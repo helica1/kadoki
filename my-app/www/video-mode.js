@@ -1443,6 +1443,22 @@
         meta.style.cssText = 'color:#9b8fd8;font-size:13px;margin-top:3px;font-variant-numeric:tabular-nums;';
         txt.append(nm, meta);
         row.append(img, txt);
+        // "YouTube": the part's own page (the YouTube app opens it when
+        // installed: the OS hands https youtube.com links to it).
+        const ytUrl = p.url || (/^[\w-]{11}$/.test(p.id || '') ? 'https://www.youtube.com/watch?v=' + p.id : '');
+        if (ytUrl) {
+          const yt = document.createElement('span');
+          yt.setAttribute('role', 'button');
+          yt.setAttribute('aria-label', 'View in YouTube');
+          yt.textContent = 'YouTube';
+          yt.style.cssText = 'flex-shrink:0;align-self:center;padding:7px 11px;border-radius:999px;font-size:13px;font-weight:600;' +
+            'color:#fff;background:rgba(255,255,255,.12);border:1px solid rgba(255,255,255,.18);';
+          yt.addEventListener('click', (e) => {
+            e.preventDefault(); e.stopPropagation();
+            try { window.open(ytUrl, '_system'); } catch (_) {}
+          });
+          row.appendChild(yt);
+        }
         // The part you're in: carry on where you are. Another: its beginning.
         row.addEventListener('click', async () => { if (!isCur) await seekAndPlay(p.startMs || 0); closeBrowser(); });
         if (isCur) curRow = row;
