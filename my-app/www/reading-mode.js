@@ -5290,7 +5290,10 @@
         } catch (_) {}
       }
       if (!didResume) {
-        await bg.play({ url, startMs: adjStart, rate });
+        // launchRestore: boot reopening the last title. Native decides whether to
+        // start (it knows if a web-only reload interrupted playing vs paused, and
+        // whether the app is foreground) — a paused book must never start itself.
+        await bg.play({ url, startMs: adjStart, rate, launchRestore: !!opts.launchRestore });
         // PLACE-LOSS guard (2026-11-07): confirm native really landed where we
         // asked. A Duo fold switch once left the new title parked at the OLD
         // title's playhead and speed (a native engine hand-off paired the wrong

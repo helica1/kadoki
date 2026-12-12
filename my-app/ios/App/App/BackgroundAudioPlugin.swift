@@ -645,6 +645,27 @@ public class BackgroundAudioPlugin: CAPPlugin, CAPBridgedPlugin {
     /// toggle / stop). Deferred automatic work captured before it — a chapter-
     /// repeat announcement's completion — yields to the newer user intent.
     private var transportGen = 0
+    // AVAudioSession interruptions (calls, Siri, AirPods route disconnects).
+    // PLACE-LOSS 2026-12-05 (Duo): an AirPods route-disconnect interruption was
+    // delivered 21 ms AFTER a remote play had re-activated the session. The
+    // player went on producing audio for 20 min while reporting !isPlaying, so
+    // the position timer stopped itself and the durable save froze at the
+    // pre-interruption spot; a later WebView reload restored to it.
+    /// Wall time of the latest session activation for a playback START.
+    private var lastStartActivateAt: TimeInterval = 0
+    /// A real interruption caught us playing: resume on End(shouldResume) if
+    /// the user hasn't issued any transport command since.
+    private var interruptedWhilePlaying = false
+    private var interruptTransportGen = -1
+    // Launch-restore autoplay gate (2026-12-05: the book "randomly" started by
+    // itself). iOS kills a suspended app's WebContent process under memory
+    // pressure; the reload runs JS boot, whose title-load cleanup stop()s us and
+    // whose restore then play()s, unconditionally. A PAUSED book therefore
+    // started on its own at the next wake (unlock, a background wake at night).
+    // stop() records what it dropped; play({launchRestore}) consults it.
+    private var lastStopAt: TimeInterval = 0
+    private var lastStopHadPlayer = false
+    private var lastStopWasPlaying = false
     // Scrub session (reader drag-scrub): grains are short audible slices at
     // the finger position. scrubGen cancels a grain's scheduled fade-out/
     // pause when a newer grain (or scrubEnd) supersedes it.
@@ -681,6 +702,9 @@ public class BackgroundAudioPlugin: CAPPlugin, CAPBridgedPlugin {
         // Foreground/background transitions: throttle the position emit and flush
         // a durable position snapshot when we background (so a background kill
         // keeps place even though the JS saver is suspended).
+        // A background launch (iOS waking the app) never posts didEnterBackground,
+        // so the default `true` would claim a visible UI.
+        if Thread.isMainThread { uiVisible = UIApplication.shared.applicationState != .background }
         let nc = NotificationCenter.default
         nc.addObserver(self, selector: #selector(appDidBackground),
                        name: UIApplication.didEnterBackgroundNotification, object: nil)
@@ -688,13 +712,122 @@ public class BackgroundAudioPlugin: CAPPlugin, CAPBridgedPlugin {
                        name: UIApplication.willEnterForegroundNotification, object: nil)
         nc.addObserver(self, selector: #selector(appWillTerminate),
                        name: UIApplication.willTerminateNotification, object: nil)
+        nc.addObserver(self, selector: #selector(onSessionInterruption(_:)),
+                       name: AVAudioSession.interruptionNotification, object: nil)
+        #if DEBUG
+        installInterruptionTestHooks()
+        #endif
+    }
+
+    #if DEBUG
+    /// Simulator test hooks (the simulator never delivers real interruptions):
+    ///   xcrun simctl spawn <udid> notifyutil -p com.helica1.yama.test.intBegan
+    ///   … .intEnded (with shouldResume) / .intStale (knock the player over just
+    ///   after a start, then deliver a late Begin — the 2026-12-05 sequence).
+    private func installInterruptionTestHooks() {
+        let center = CFNotificationCenterGetDarwinNotifyCenter()
+        let me = Unmanaged.passUnretained(self).toOpaque()
+        for name in ["intBegan", "intEnded", "intStale"] {
+            CFNotificationCenterAddObserver(center, me, { _, obs, cfName, _, _ in
+                guard let obs = obs, let n = cfName?.rawValue as String? else { return }
+                let plugin = Unmanaged<BackgroundAudioPlugin>.fromOpaque(obs).takeUnretainedValue()
+                DispatchQueue.main.async { plugin.runInterruptionTestHook(String(n.split(separator: ".").last ?? "")) }
+            }, "com.helica1.yama.test.\(name)" as CFString, nil, .deliverImmediately)
+        }
+    }
+    private func runInterruptionTestHook(_ which: String) {
+        NSLog("[BackgroundAudio] TEST hook %@", which)
+        let post: (AVAudioSession.InterruptionType, UInt) -> Void = { type, opts in
+            var info: [AnyHashable: Any] = [AVAudioSessionInterruptionTypeKey: type.rawValue]
+            if type == .ended { info[AVAudioSessionInterruptionOptionKey] = opts }
+            else { info[AVAudioSessionInterruptionReasonKey] = UInt(0) }
+            NotificationCenter.default.post(name: AVAudioSession.interruptionNotification, object: nil, userInfo: info)
+        }
+        switch which {
+        case "intBegan":
+            player?.pause()   // what the system does to the player
+            post(.began, 0)
+        case "intEnded":
+            post(.ended, AVAudioSession.InterruptionOptions.shouldResume.rawValue)
+        case "intStale":
+            lastStartActivateAt = Date().timeIntervalSince1970
+            player?.pause()   // knocked over right after our start
+            post(.began, 0)
+        default: break
+        }
+    }
+    #endif
+
+    // MARK: - Interruptions
+
+    @objc private func onSessionInterruption(_ note: Notification) {
+        guard let info = note.userInfo,
+              let typeRaw = info[AVAudioSessionInterruptionTypeKey] as? UInt,
+              let type = AVAudioSession.InterruptionType(rawValue: typeRaw) else { return }
+        let reason = (info[AVAudioSessionInterruptionReasonKey] as? UInt) ?? 0
+        let optsRaw = (info[AVAudioSessionInterruptionOptionKey] as? UInt) ?? 0
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self else { return }
+            if type == .began { self.interruptionBegan(reason: reason) }
+            else { self.interruptionEnded(shouldResume: AVAudioSession.InterruptionOptions(rawValue: optsRaw).contains(.shouldResume)) }
+        }
+    }
+
+    private func interruptionBegan(reason: UInt) {
+        guard let p = player else { return }
+        let sinceStart = Date().timeIntervalSince1970 - lastStartActivateAt
+        if sinceStart < 1.5 && !scrubActive {
+            // STALE: the system interrupted us BEFORE our latest start, but the
+            // notice only arrived after it. The session is active and audio is
+            // flowing; only the player's state was knocked over. Re-sync it so
+            // the position timer and durable saves keep tracking the playhead.
+            let gen = fadeGeneration
+            NSLog("[BackgroundAudio] interruption began %.0f ms after our start (reason %lu) — stale, re-syncing", sinceStart * 1000, reason)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
+                guard let self = self, let q = self.player, q === p, !self.scrubActive,
+                      self.fadeGeneration == gen else { return }   // a pause/play/seek since → user intent wins
+                if !q.isPlaying {
+                    if q.duration > 0, q.currentTime >= q.duration - 1 { return }   // at the end: nothing to resume
+                    NSLog("[BackgroundAudio] stale interruption left player stopped at %.1fs — replaying", q.currentTime)
+                    self.startFaded(q)   // click-free if it really had gone silent
+                }
+                self.startPositionTimer()
+                self.emitState(playing: true)
+                self.updateNowPlaying()
+            }
+            return
+        }
+        let wasPlaying = p.isPlaying || positionTimer != nil
+        NSLog("[BackgroundAudio] interruption began (reason %lu) playing=%d at %.1fs", reason, wasPlaying ? 1 : 0, p.currentTime)
+        guard wasPlaying else { return }
+        interruptedWhilePlaying = true
+        interruptTransportGen = transportGen
+        stopPositionTimer()
+        saveLastPositionNow()   // durable now: a call can outlast the process (jetsam / WebView reload)
+        emitState(playing: false)
+        postLiveTick(ms: Int(p.currentTime * 1000), playing: false)
+        updateNowPlaying()
+    }
+
+    private func interruptionEnded(shouldResume: Bool) {
+        let resume = interruptedWhilePlaying && shouldResume && transportGen == interruptTransportGen
+        interruptedWhilePlaying = false
+        NSLog("[BackgroundAudio] interruption ended shouldResume=%d → resume=%d", shouldResume ? 1 : 0, resume ? 1 : 0)
+        guard resume, let p = player, !p.isPlaying else { return }
+        if p.duration > 0, p.currentTime >= p.duration - 1 { return }
+        ensureSessionActive()
+        startFaded(p)
+        startPositionTimer()
+        emitState(playing: true)
+        postLiveTick(ms: Int(p.currentTime * 1000), playing: true)
+        updateNowPlaying()
     }
 
     @objc private func appDidBackground() {
         uiVisible = false
         // Still playing as we background: make sure the session is the
         // background-capable playback category, or iOS mutes us on lock.
-        if let p = player, p.isPlaying { ensureSessionActive() }
+        if let p = player, p.isPlaying { ensureSessionActive(markStart: false) }
         saveLastPositionNow()
         if positionTimer != nil { startPositionTimer() }   // re-arm at the slow cadence
     }
@@ -756,7 +889,8 @@ public class BackgroundAudioPlugin: CAPPlugin, CAPBridgedPlugin {
 
     /// Activate the audio session right before playback (lazy). Safe to call
     /// repeatedly — AVAudioSession.setActive(true) is idempotent.
-    private func ensureSessionActive() {
+    private func ensureSessionActive(markStart: Bool = true) {
+        if markStart { lastStartActivateAt = Date().timeIntervalSince1970 }
         // The category is set once at load, but the shared session can be
         // switched under us (seen 2026-11-24 on the Duo: playing as the default
         // SoloAmbient, which iOS silences the moment the screen locks — audio
@@ -1074,7 +1208,6 @@ public class BackgroundAudioPlugin: CAPPlugin, CAPBridgedPlugin {
         noteUserTransport()      // a new start supersedes any deferred automatic resume
         seekGeneration += 1      // …and any seek still waiting out its fade
         stopRateRamp()
-        ensureSessionActive()    // lazy activation (session is deactivated on stop)
         // call.getInt/getDouble — getDouble is reliable for fractional JSON Numbers.
         let startMs = call.getDouble("startMs") ?? 0
         // JS's rate is authoritative for a fresh play: it's computed for the
@@ -1083,6 +1216,28 @@ public class BackgroundAudioPlugin: CAPPlugin, CAPBridgedPlugin {
         endRemoteListen()
         let rate = Float(call.getDouble("rate") ?? 1.0)
         screenRate = rate
+        // Launch restore (JS boot reopening the last title in AUDIO): start only
+        // if that is what the user had. Web-only reload (this process still held
+        // a player when boot's stop() ran moments ago) → keep its play/pause.
+        // Real cold launch → play only when the user is looking at the app, never
+        // on a background launch. Paused = loaded + positioned + on the lock
+        // screen, so the next play resumes exactly here.
+        var autoStart = true
+        if call.getBool("launchRestore") == true {
+            let now = Date().timeIntervalSince1970
+            if lastStopHadPlayer && now - lastStopAt < 60 {
+                autoStart = lastStopWasPlaying
+            } else {
+                autoStart = uiVisible
+            }
+            NSLog("[BackgroundAudio] launch restore: %@ (reload=%d wasPlaying=%d visible=%d)",
+                  autoStart ? "playing" : "loaded PAUSED",
+                  (lastStopHadPlayer && now - lastStopAt < 60) ? 1 : 0, lastStopWasPlaying ? 1 : 0, uiVisible ? 1 : 0)
+        }
+        // Lazy activation (the session is deactivated on stop). NOT for a paused
+        // restore: an active non-mixable .playback session would silence another
+        // app's audio (music at night) for a book nobody asked to play.
+        if autoStart { ensureSessionActive() }
 
         // Accept both bare paths and file:// URIs.
         let url: URL
@@ -1107,7 +1262,9 @@ public class BackgroundAudioPlugin: CAPPlugin, CAPBridgedPlugin {
             v.currentTime = max(0, startMs / 1000.0)
             fadeGeneration += 1
             let fadeMs = call.getDouble("fadeMs") ?? Self.defaultFadeMs
-            if fadeMs > 0 {
+            if !autoStart {
+                v.volume = 1.0
+            } else if fadeMs > 0 {
                 v.volume = 0.0
                 v.play()
                 v.setVolume(1.0, fadeDuration: fadeMs / 1000.0)
@@ -1117,8 +1274,8 @@ public class BackgroundAudioPlugin: CAPPlugin, CAPBridgedPlugin {
             }
             self.player = v
             self.currentRate = rate
-            startPositionTimer()
-            emitState(playing: true)
+            if autoStart { startPositionTimer() }
+            emitState(playing: autoStart)
             updateNowPlaying()
             #if os(visionOS)
             Task { @MainActor in KadokiVideoModel.shared.adopt(v) }
@@ -1149,7 +1306,9 @@ public class BackgroundAudioPlugin: CAPPlugin, CAPBridgedPlugin {
                 e.currentTime = max(0, startMs / 1000.0)
                 fadeGeneration += 1
                 let fadeMs = call.getDouble("fadeMs") ?? Self.defaultFadeMs
-                if fadeMs > 0 {
+                if !autoStart {
+                    e.volume = 1.0
+                } else if fadeMs > 0 {
                     e.volume = 0.0
                     e.play()
                     e.setVolume(1.0, fadeDuration: fadeMs / 1000.0)
@@ -1159,8 +1318,8 @@ public class BackgroundAudioPlugin: CAPPlugin, CAPBridgedPlugin {
                 }
                 self.player = e
                 self.currentRate = rate
-                startPositionTimer()
-                emitState(playing: true)
+                if autoStart { startPositionTimer() }
+                emitState(playing: autoStart)
                 updateNowPlaying()
                 call.resolve()
                 return
@@ -1183,7 +1342,9 @@ public class BackgroundAudioPlugin: CAPPlugin, CAPBridgedPlugin {
             // New playback supersedes any pending faded-pause.
             fadeGeneration += 1
             let fadeMs = call.getDouble("fadeMs") ?? Self.defaultFadeMs
-            if fadeMs > 0 {
+            if !autoStart {
+                p.volume = 1.0
+            } else if fadeMs > 0 {
                 p.volume = 0.0
                 p.play()
                 p.setVolume(1.0, fadeDuration: fadeMs / 1000.0)
@@ -1194,10 +1355,10 @@ public class BackgroundAudioPlugin: CAPPlugin, CAPBridgedPlugin {
 
             self.player = p
             self.currentRate = rate
-            startPositionTimer()
-            emitState(playing: true)
+            if autoStart { startPositionTimer() }
+            emitState(playing: autoStart)
             updateNowPlaying()
-            call.resolve()
+            call.resolve(["playing": autoStart])
         } catch {
             call.reject("play failed: \(error.localizedDescription)")
         }
@@ -1249,6 +1410,9 @@ public class BackgroundAudioPlugin: CAPPlugin, CAPBridgedPlugin {
         stopPositionTimer()
         saveLastPositionNow()   // before the player/url are cleared (parity with Android ACTION_STOP)
         let msAtStop = Int((player?.currentTime ?? 0) * 1000)
+        lastStopAt = Date().timeIntervalSince1970
+        lastStopHadPlayer = player != nil
+        lastStopWasPlaying = player.map { ($0.isPlaying && !pauseFadePending) } ?? false
         fadeGeneration += 1          // a pending faded pause must not emit for a player we're dropping
         let old = player
         player = nil
@@ -1995,6 +2159,10 @@ public class BackgroundAudioPlugin: CAPPlugin, CAPBridgedPlugin {
             let now = Date().timeIntervalSince1970
             if p.isPlaying && now - self.lastDurableSaveAt >= 5 { self.saveLastPositionNow() }
             if !p.isPlaying {
+                // Stopped under us (interruption, route change): pin where it
+                // stopped before the timer goes quiet. Skip 0 — a finished
+                // AVAudioPlayer rewinds to 0, which must not overwrite the place.
+                if p.currentTime > 0.5 { self.saveLastPositionNow() }
                 self.stopPositionTimer()
             }
         }

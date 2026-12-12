@@ -866,7 +866,9 @@
             resumeOnly,
             // background→audio handoff: openAudiobookMode must not issue any
             // transport call that could disturb the already-playing audio.
-            autoSwitch: !!(opts && opts.autoSwitch)
+            autoSwitch: !!(opts && opts.autoSwitch),
+            // Boot restore only (not a library title tap): native may load paused.
+            launchRestore: !!(opts && opts.launchRestore)
           });
           window._reentryDismissedByTab = false;
         } else if (mode === 'read' && typeof window.openReadingMode === 'function') {
@@ -1934,7 +1936,7 @@
       }
       if (targetMode && targetMode !== currentMode &&
           typeof window.setShellMode === 'function') {
-        window.setShellMode(targetMode, { force: true, titleOpen: true });
+        window.setShellMode(targetMode, { force: true, titleOpen: true, launchRestore: true });
       }
       // Lift the boot cover once the restored mode has settled. READ lifts
       // itself when the reader entry finishes (revealApp is wired into
