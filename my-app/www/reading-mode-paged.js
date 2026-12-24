@@ -5239,6 +5239,7 @@
     if (progressInlineEl) progressInlineEl.textContent = text;
   }
 
+  let _readAtEnd = false, _readAtEndTid = null;
   function updateProgress(opts) {
     if (!progressEl && !progressInlineEl) return;
     const mode = _activeMode();
@@ -5250,7 +5251,9 @@
         writeStripText(_fmtHms(a.ms) + ' / ' + _fmtHms(a.dur));
         return;
       }
-      // No duration yet — fall through to default.
+      // No playhead yet (title still opening). The hidden reader's page is not
+      // the listener's place, so never show it here.
+      if (window.audiobookActive) { writeStripText('—'); return; }
     }
 
     // --- CARD MODE: card / total ---
@@ -5297,11 +5300,25 @@
         // fit per page.
         let chosen = null;
         let chosenLeft = Infinity;
+        let lastVisible = false;
         if (chunks?.length) {
+          const lastCh = chunks[chunks.length - 1];
           for (const v of _visibleChunkRects().list) {
             if (v.r.left < chosenLeft) { chosen = v.ch; chosenLeft = v.r.left; }
+            if (v.ch === lastCh) lastVisible = true;
           }
         }
+        // series.js "Next in series" pill: the book's final page is on screen,
+        // or the reader is within the last 2% (afterword / colophon pages).
+        try {
+          const off0 = chosen ? (parseInt(chosen.dataset.jpOff) || 0) : 0;
+          const atEnd = mode === 'read' && chunks?.length > 0 &&
+            (lastVisible || (totalJpChars > 0 && off0 >= totalJpChars * 0.98));
+          if (atEnd !== _readAtEnd || currentTitleId !== _readAtEndTid) {
+            _readAtEnd = atEnd; _readAtEndTid = currentTitleId;
+            window.dispatchEvent(new CustomEvent('kadoki:read-end', { detail: { atEnd } }));
+          }
+        } catch (_) {}
         if (chosen) {
           const off = parseInt(chosen.dataset.jpOff) || 0;
           const len = parseInt(chosen.dataset.jpLen) || 0;
@@ -6273,7 +6290,12 @@
     }, { passive: true });
   }
 
-  async function loadEpubFromUri(uri, name, cachePath) {
+  // own() — false once this load has been overtaken by another title's. Checked
+  // after every wait, before anything shared is touched: a slow load used to
+  // finish last and put its text on screen under the other title.
+  async function loadEpubFromUri(uri, name, cachePath, own) {
+    const _own = own || (() => true);
+    const _tid = window._activeTitleId || null;
     try {
       ensureView();
       // Snapshot the OUTGOING book's freshest line FIRST — before any reset or
@@ -6317,15 +6339,19 @@
       } else {
         throw new Error('no read source');
       }
+      if (!_own()) return false;
       const response = await fetch(window.Capacitor.convertFileSrc(path));
       if (!response.ok) throw new Error(`fetch ${response.status}`);
       // A plain-text book (.txt) is read directly into paragraphs; EPUBs are
       // unzipped + spine-walked. Detect by the attachment name / source extension.
+      if (!_own()) return false;
       const _isTxt = /\.txt$/i.test(name || '') || /\.txt$/i.test(String(uri || cachePath || ''));
       let sectionCount = 0;
       const _aiSectionLabels = [];   // ai-chunks.js: per data-kadoki-section idx
       if (_isTxt) {
-        innerEl.innerHTML = _txtToReaderHtml(await response.text());
+        const _txt = await response.text();
+        if (!_own()) return false;
+        innerEl.innerHTML = _txtToReaderHtml(_txt);
         sectionCount = 1;
         // ai-chunks.js section marker (attribute only — no layout/offset effect)
         try {
@@ -6344,11 +6370,12 @@
         // text-only JP novel (the common case) gets the full speedup, an
         // illustrated book just falls back to the normal parse. ──
         const _epubSig = 'epub|' + blob.size;
-        const _readCacheKey = window._activeTitleId ? ('READ_HTML_V1_' + window._activeTitleId) : null;
+        const _readCacheKey = _tid ? ('READ_HTML_V1_' + _tid) : null;
         let _fromReadCache = false;
         if (_readCacheKey && window.blobStore?.get) {
           try {
             const raw = await window.blobStore.get(_readCacheKey);
+            if (!_own()) return false;
             if (raw) {
               const obj = JSON.parse(raw);
               if (obj && obj.sig === _epubSig && typeof obj.html === 'string' && obj.html) {
@@ -6360,6 +6387,7 @@
             }
           } catch (_) {}
         }
+        if (!_own()) return false;
         if (!_fromReadCache) {
         const zip = await JSZip.loadAsync(blob);
 
@@ -6473,6 +6501,7 @@
           }
         }
 
+        if (!_own()) return false;
         innerEl.innerHTML = sections.join('\n');
         sectionCount = sections.length;
         // Decode images BEFORE layout settles and the bookmark restore below
@@ -6531,6 +6560,7 @@
             }
           }
         } catch (_) {}
+        if (!_own()) return false;
         // Persist the rendered HTML for an instant reopen — image-free books only
         // (a cached <img> would carry a dead blob: URL). Stored in IndexedDB.
         if (_readCacheKey && window.blobStore?.set && !innerEl.querySelector('img')) {
@@ -6652,6 +6682,7 @@
       // Layout settles over 2 RAFs on iOS.
       await new Promise(r => requestAnimationFrame(r));
       await new Promise(r => requestAnimationFrame(r));
+      if (!_own()) return false;
       recompute();
       // Re-load SRT cues for this book and rebuild cue→chunk mapping.
       // Fire-and-forget; failures just disable audio-follow.
@@ -6672,9 +6703,11 @@
       let resumeLeft = 0;
       const sl = parseFloat(await getPref(KEY_LAST_SCROLL_PREFIX + name) || '0');
       if (Number.isFinite(sl)) resumeLeft = sl;
+      if (!_own()) return false;
       savedReadScrollLeft = resumeLeft; // raw-scroll fallback for restoreReadScrollIfNoCard
       // Bookmark = the LINE you were on → engine-agnostic, line-exact reopen.
       const _bmRaw = await getPref(KEY_BOOKMARK_PREFIX + name);
+      if (!_own()) return false;
       const _bmIdx = (_bmRaw != null && _bmRaw !== '') ? parseInt(_bmRaw) : -1;
       _bookmarkChunkIdx = (Number.isFinite(_bmIdx) && _bmIdx >= 0) ? _bmIdx : -1;
       // A book imported from ッツ (ttu-import.js) carries ttu's reading place
@@ -6703,7 +6736,9 @@
         // Trust the exact cue only if it was saved for THIS bookmark paragraph.
         if (rc && Number.isFinite(rc.cue) && rc.cue >= 0 && Number.isFinite(rc.chunk) && rc.chunk === _bookmarkChunkIdx) _bookmarkCueIdx = rc.cue;
       } catch (_) {}
+      if (!_own()) return false;
       await setPref(KEY_LAST_NAME, name);
+      if (!_own()) return false;
       suppressScrollSave = true;
       lastProgrammaticScrollTime = Date.now(); // this restore is not "reading"
       // Wait for vertical-rl layout to settle so the bookmark chunk has a real
@@ -6711,6 +6746,7 @@
       // scroll silently no-ops on a zero-width rect (without this the book could
       // sit at 0 with no retry).
       try { await _waitForPagedLayout(2500); } catch (_) {}
+      if (!_own()) return false;
       let _restored = false;
       if (_bookmarkChunkIdx >= 0 && _bookmarkChunkIdx < chunks.length) {
         const _ch = chunks[_bookmarkChunkIdx];
@@ -6732,8 +6768,10 @@
           log('[restore] stale scrollLeft ' + resumeLeft + ' > max ' + _max + ' — skipped (would clamp to book end)');
         }
       }
-      setTimeout(() => { suppressScrollSave = false; }, 200);
+      setTimeout(() => { if (!own || own.latest()) suppressScrollSave = false; }, 200);
+      return true;
     } catch (e) {
+      if (!_own()) return false;
       log('loadEpub error:', e);
       // Never leave scroll-saves suppressed for the session on a failed load.
       suppressScrollSave = false;
@@ -7344,6 +7382,7 @@
   let currentTitleId = null;
   let _epubLoadPromise = null;   // in-flight load, to coalesce concurrent callers
   let _epubLoadTitleId = null;
+  let _epubLoadSeq = 0;
   // True iff a cache file is gone/empty (OS evicted it). Conservative: only
   // reports missing when stat fails/zero on BOTH path forms.
   async function _fileMissing(path) {
@@ -7413,12 +7452,26 @@
     // caller always sees it.
     if (_epubLoadPromise && _epubLoadTitleId === titleId) return _epubLoadPromise;
     _epubLoadTitleId = titleId;
+    const seq = ++_epubLoadSeq;
+    const own = () => seq === _epubLoadSeq && window._activeTitleId === titleId;
+    own.latest = () => seq === _epubLoadSeq;
+    // Overtaken: forget the half-loaded book so reopening it loads it afresh.
+    // If a newer load is running, the screen and flags are already its own.
+    const dropped = () => {
+      log('load of ' + titleId + ' overtaken — dropped');
+      if (seq !== _epubLoadSeq) return false;
+      currentTitleId = null;
+      innerEl.innerHTML = '';
+      suppressScrollSave = false;
+      return false;
+    };
     _epubLoadPromise = (async () => {
       try {
         const titles = await window.titleStore.list();
         const t = titles.find(x => x.id === titleId);
         const ep = t?.attachments?.epub;
         if (!ep?.name || !(ep.uri || ep.cachePath)) return false;   // accept a synced cache copy, not just a uri
+        if (!own()) return false;
         currentTitleId = titleId;
         // DURABILITY: a synced read source is a CACHE file (no uri); the OS can evict
         // CACHE. If it's gone but we know its Drive id, re-download it before loading.
@@ -7435,8 +7488,10 @@
         } else if (!ep.uri && ep.cachePath && window.rebaseContainerPath) {
           try { ep.cachePath = (await window.rebaseContainerPath(ep.cachePath)) || ep.cachePath; } catch (_) {}
         }
+        if (!own()) return dropped();
         log(`Auto-load from active title: ${ep.name}`);
-        await loadEpubFromUri(ep.uri || null, ep.name, ep.cachePath || null);
+        const done = await loadEpubFromUri(ep.uri || null, ep.name, ep.cachePath || null, own);
+        if (done === false && !own()) return dropped();
         window._synthBookLoadedCues = (ep.auto && Number.isFinite(ep.cueCount)) ? ep.cueCount : 0;
         window._synthBookLoadedAi = ep.auto ? (ep.aiCleaned || 0) : 0;
         _setSynthChip(!!ep.auto);
@@ -7445,8 +7500,7 @@
         log('tryLoadFromActiveTitle error: ' + (e?.message || e));
         return false;
       } finally {
-        _epubLoadPromise = null;
-        _epubLoadTitleId = null;
+        if (seq === _epubLoadSeq) { _epubLoadPromise = null; _epubLoadTitleId = null; }
       }
     })();
     return _epubLoadPromise;

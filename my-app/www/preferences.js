@@ -582,6 +582,15 @@
             try { window._refreshLockscreenArt?.(); } catch (_) {}
           }
         )));
+        // series.js: when an audiobook ends, open the next volume of its series
+        // (detected automatically) and keep playing. Off = a "Next" button only.
+        block.appendChild(row(window.i18n.t('pj.series_autonext', 'Continue to next book in series'), toggle(
+          () => { try { return localStorage.getItem('SERIES_AUTONEXT') !== '0'; } catch (_) { return true; } },
+          (on) => {
+            try { localStorage.setItem('SERIES_AUTONEXT', on ? '1' : '0'); } catch (_) {}
+            try { window.kadokiSeries?.rearm?.(); } catch (_) {}
+          }
+        )));
         // Generated (on-device) subtitles: comma-grained phrases vs the native
         // sentence-grained cues. Read synchronously by auto-transcribe.js;
         // affects newly split cues, so a change fully applies on next title open.

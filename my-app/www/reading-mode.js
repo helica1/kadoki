@@ -3678,7 +3678,7 @@
   // otherwise return the LAST transcribed cue, freezing a stale line on screen
   // with no hint that anything is happening. Bar = the job's progress toward
   // the playhead; small line = whole-book coverage.
-  let _abSyncShown = false, _abSyncLastPaint = 0;
+  let _abSyncShown = false, _abSyncLastPaint = 0, _abSyncTimer = null, _abSyncPosMs = 0;
   function abRenderSyncIndicator(cueEl, st) {
     const now = Date.now();
     if (_abSyncShown && now - _abSyncLastPaint < 250) return;
@@ -3713,6 +3713,18 @@
     else { fill.classList.add('idle'); fill.style.width = ''; }
     box.querySelector('.ab-sync-sub').textContent = cov;
     _abSyncShown = true;
+    // Position events stop while paused, so nothing else would take this
+    // screen down once the subtitles arrive (it sat on "Syncing…" until play).
+    if (!_abSyncTimer) {
+      const tid = window._activeTitleId;
+      _abSyncTimer = setInterval(() => {
+        if (!_abSyncShown || window._activeTitleId !== tid || !document.body.classList.contains('mode-audio')) {
+          clearInterval(_abSyncTimer); _abSyncTimer = null; return;
+        }
+        if (document.hidden) return;
+        try { abUpdateCueDisplay(_abSyncPosMs); } catch (_) {}
+      }, 1000);
+    }
   }
 
   function abUpdateCueDisplay(positionMs) {
@@ -3749,6 +3761,7 @@
       try { st = window.autoTranscribe?.syncState?.(positionMs); } catch (_) { st = null; }
       if (st) {
         const el = document.getElementById('audiobookCueText');
+        _abSyncPosMs = positionMs;
         if (el) abRenderSyncIndicator(el, st);
         return;
       }
@@ -3789,8 +3802,13 @@
     // the __onPagedCueUpdate hook (listening stats) below STILL run.
     const _hidden = !!document.hidden;
     const cueEl = _hidden ? null : document.getElementById('audiobookCueText');
+    // Freshly transcribed stretch whose first line hasn't been spoken yet: the
+    // "current" cue is the last one before the gap, possibly many minutes old.
+    // Never present that as what is being said now.
+    const _staleCue = idx >= 0 && positionMs - (abCues[idx].endMs || abCues[idx].startMs) > 15000 &&
+      window.autoTranscribe?.isCoveredMs?.(positionMs) === true;
     if (cueEl) {
-      if (idx >= 0) {
+      if (idx >= 0 && !_staleCue) {
         renderAudiobookCueTokens(cueEl, abCues[idx].text, idx);
         // Karaoke: word-level sweep on the freshly rendered cue (no-op
         // without word timings). Video titles / YouTube Collections without
@@ -4341,6 +4359,7 @@
   // Exposed so Drive sync can flush the live playhead into the durable layer
   // before snapshotting (ownership-gated + forward-only inside).
   window.flushAudioPositionNow = flushAudioPositionNow;
+  window.abReconcileFromNative = reconcileAudioFromNative;   // title switch: save the outgoing title's exact native place
 
   // Synthesized History entry for a recovered native/durable audio spot — makes
   // the pre-kill playhead visible in History even after process death (fix 3b).
@@ -5017,8 +5036,10 @@
         }
       }
     }
+    const _openTid = window._activeTitleId;
+    const _superseded = () => window._activeTitleId !== _openTid;   // another title was opened meanwhile
     const ok = await abLoadContextForCurrentDeck();
-    if (!ok) return;
+    if (!ok || _superseded()) return;
     if (!view) return;
     setPref(KEYS.AUDIOBOOK_OPEN, 'true');
     const titleEl = document.getElementById('audiobookTitle');
@@ -5034,7 +5055,11 @@
     window.audiobookActive = true;
     // Capture the deck that owns this audio session — closeAudiobookMode must
     // save under THIS key even if #deckName has already flipped to a new title.
-    abOpenedDeckName = abContextLoadedForDeck || currentDeckName();
+    const _openDeck = abContextLoadedForDeck || currentDeckName();
+    // New title: the mirror still holds the OLD title's playhead. A switch that
+    // cuts this open short would save it under the new name.
+    if (_openDeck !== abOpenedDeckName) { abPositionRef.ms = 0; abPositionRef.durMs = 0; }
+    abOpenedDeckName = _openDeck;
     // Continuity baseline for TIME crediting (playhead vs wall-clock), reset per
     // session so time isn't credited across the gap. The CHAR high-water
     // (_lastAudioCueIdxForStats) is deliberately NOT reset here — resetting it made
@@ -5090,6 +5115,7 @@
     let _floorRaised = false;   // true ⇒ native getState() floored us (keeps smart-rewind's existing meaning)
     let _floored = false;       // true ⇒ ANY native floor (warm getState OR cold getLastSaved) raised startMs
     let _nativePlaying = false; // true ⇒ getState() saw this audio actively playing
+    let _launchRewindMs = 0;    // rewind native applies if a launch restore starts playing
     let _fromSavedPos = false;  // true ⇒ startMs came from the saved-position fallback
     if (startMs == null) {
       _fromSavedPos = true;
@@ -5216,9 +5242,16 @@
         }
         // Unknown last-listen time → no rewind (safe default: don't move).
         if (_ts > 0 && Date.now() - _ts >= SMART_REWIND_IDLE_MS) {
-          startMs = Math.max(0, startMs - SMART_REWIND_MS);
-          _lastListenWallMs = Date.now();   // latch — never double-apply
-          console.log('[ab] smart rewind (entry): startMs → ' + startMs);
+          if (opts.launchRestore && window.Capacitor?.getPlatform?.() === 'ios') {
+            // Native may load this PAUSED; rewinding then moved the place back
+            // 30 s on every launch without a second heard. Native applies it
+            // only if it really starts; otherwise the next play does.
+            _launchRewindMs = Math.min(startMs, SMART_REWIND_MS);
+          } else {
+            startMs = Math.max(0, startMs - SMART_REWIND_MS);
+            _lastListenWallMs = Date.now();   // latch — never double-apply
+            console.log('[ab] smart rewind (entry): startMs → ' + startMs);
+          }
         }
       }
     } catch (_) {}
@@ -5293,7 +5326,8 @@
         // launchRestore: boot reopening the last title. Native decides whether to
         // start (it knows if a web-only reload interrupted playing vs paused, and
         // whether the app is foreground) — a paused book must never start itself.
-        await bg.play({ url, startMs: adjStart, rate, launchRestore: !!opts.launchRestore });
+        if (_superseded()) return;
+        await bg.play({ url, startMs: adjStart, rate, launchRestore: !!opts.launchRestore, launchRewindMs: _launchRewindMs });
         // PLACE-LOSS guard (2026-11-07): confirm native really landed where we
         // asked. A Duo fold switch once left the new title parked at the OLD
         // title's playhead and speed (a native engine hand-off paired the wrong
@@ -5301,8 +5335,12 @@
         // since, put it back; and re-assert this mode's speed.
         try { window.applyActivePlaybackRate?.(); } catch (_) {}
         const _gen = window._kTransportGen || 0, _tid = window._activeTitleId, _want = adjStart;
-        const _landCheck = async (tag) => {
+        const _armedAt = Date.now();
+        const _landCheck = async (tag, due) => {
           try {
+            // Timers freeze with the app: a check that runs late would undo
+            // everything heard in between.
+            if (Date.now() - _armedAt > due + 2000) return;
             if ((window._kTransportGen || 0) !== _gen || window._activeTitleId !== _tid) return;
             const s = await bg.getState();
             if (!s || !s.ready || !_abSameAudioFile(s.url, url)) return;
@@ -5313,8 +5351,8 @@
             try { window.applyActivePlaybackRate?.(); } catch (_) {}
           } catch (_) {}
         };
-        setTimeout(() => _landCheck('1.5s'), 1500);
-        setTimeout(() => _landCheck('5s'), 5000);
+        setTimeout(() => _landCheck('1.5s', 1500), 1500);
+        setTimeout(() => _landCheck('5s', 5000), 5000);
       }
       _abSessionHadAudio = true;   // transport issued — later mode switches are in-session, not boot restores
       // Lock-screen / Control Center metadata, now with cover art pulled from
@@ -5333,6 +5371,17 @@
         try {
           const s = await bg.getState();
           if (s && (s.ready || s.positionMs > 0)) {
+            // A paused launch restore sends no position events: take the
+            // playhead and length from native, or the strip has no audio
+            // position and shows the hidden reader's page ("58 / … · 0%").
+            if (s.ready && s.positionMs > 0 && _abSameAudioFile(s.url, url) && abEngineOwnsActiveDeck()) {
+              abPositionRef.ms = s.positionMs;
+              if (Number(s.durationMs) > 0) abPositionRef.durMs = s.durationMs;
+              if (document.body.classList.contains('mode-audio')) {
+                try { _abPaintTimeLabelScrub(); } catch (_) {}
+                try { window.pagedUpdateProgressForCue?.(window._lastAudioCueIdx ?? -1); } catch (_) {}
+              }
+            }
             // Reset abCurrentCueIdx so abUpdateCueDisplay forces a re-render.
             abCurrentCueIdx = -2;
             abUpdateCueDisplay(s.positionMs || startMs);

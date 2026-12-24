@@ -62,14 +62,15 @@ struct LibTitle: Identifiable, Hashable {
     let want: Bool
     let readingBook: Bool
     let canReadingBook: Bool
-    var listeningBook: Bool = false
-    var canListeningBook: Bool = false
     let cloud: Bool
     let summary: [String]
     let tags: [String]
     let canSummarize: Bool
     /// "" (no iCloud) | "none" (can upload) | "local" | "cloud" (files only in iCloud)
     var icloud: String = ""
+    /// Inside a series: the name without the series name in front.
+    var short: String = ""
+    var label: String { short.isEmpty ? name : short }
 
     static func == (a: LibTitle, b: LibTitle) -> Bool { a.id == b.id }
     func hash(into h: inout Hasher) { h.combine(id) }
@@ -79,6 +80,10 @@ struct LibGroup: Identifiable {
     let id: String
     let series: String
     let titles: [LibTitle]
+    /// Series only: where its fold state is kept, "20 volumes · 14h", "Now: …".
+    var key = ""
+    var sub = ""
+    var now = ""
 }
 
 struct LibFolder: Identifiable { var id: String { name }; let name: String; let count: Int }
@@ -91,6 +96,7 @@ final class LibraryStore: ObservableObject {
     @Published var folders: [LibFolder] = []
     @Published var pinned: [LibTitle] = []
     @Published var groups: [LibGroup] = []
+    @Published var openSeries: Set<String> = []
     @Published var empty = ""
     @Published var view = "list"
     @Published var filter = "all"
@@ -116,9 +122,8 @@ final class LibraryStore: ObservableObject {
 
     private func title(_ d: [String: Any]) -> LibTitle {
         var t = baseTitle(d)
-        t.listeningBook = d["listeningBook"] as? Bool ?? false
-        t.canListeningBook = d["canListeningBook"] as? Bool ?? false
         t.icloud = d["icloud"] as? String ?? ""
+        t.short = d["short"] as? String ?? ""
         return t
     }
     private func baseTitle(_ d: [String: Any]) -> LibTitle {
@@ -140,8 +145,10 @@ final class LibraryStore: ObservableObject {
         folders = ((d["folders"] as? [[String: Any]]) ?? []).map { LibFolder(name: $0["name"] as? String ?? "", count: $0["count"] as? Int ?? 0) }
         pinned = ((d["pinned"] as? [[String: Any]]) ?? []).map(title)
         groups = ((d["groups"] as? [[String: Any]]) ?? []).enumerated().map { i, g in
-            LibGroup(id: "g\(i)", series: g["series"] as? String ?? "", titles: ((g["titles"] as? [[String: Any]]) ?? []).map(title))
+            LibGroup(id: "g\(i)", series: g["series"] as? String ?? "", titles: ((g["titles"] as? [[String: Any]]) ?? []).map(title),
+                     key: g["key"] as? String ?? "", sub: g["sub"] as? String ?? "", now: g["now"] as? String ?? "")
         }
+        openSeries = Set(((d["groups"] as? [[String: Any]]) ?? []).compactMap { ($0["open"] as? Bool ?? false) ? $0["key"] as? String : nil })
         empty = d["empty"] as? String ?? ""
         view = d["view"] as? String ?? "list"
         filter = d["filter"] as? String ?? "all"
@@ -177,6 +184,17 @@ final class LibraryStore: ObservableObject {
     @Published var confirmDelete: LibTitle?
     func deleteConfirmed(_ id: String) { act("deleteNow", id) }
 
+    var seriesKeys: [String] { groups.compactMap { $0.key.isEmpty ? nil : $0.key } }
+
+    /// Folds here at once; JS only remembers the choice.
+    func setSeries(_ keys: [String], open: Bool) {
+        guard !keys.isEmpty, let d = try? JSONSerialization.data(withJSONObject: keys), let json = String(data: d, encoding: .utf8) else { return }
+        withAnimation(.easeInOut(duration: 0.22)) {
+            if open { openSeries.formUnion(keys) } else { openSeries.subtract(keys) }
+        }
+        act(open ? "seriesOpen" : "seriesClose", "", json)
+    }
+
     func close() { webView?.evaluateJavaScript("window.__kadokiLibClose()", completionHandler: nil) }
 
     var allTitles: [LibTitle] { groups.flatMap { $0.titles } }
@@ -195,7 +213,7 @@ final class LibraryStore: ObservableObject {
             let t = g.titles.filter(keep)
             if g.series.isEmpty { run += t; continue }
             flush()
-            if !t.isEmpty { out.append(LibGroup(id: "series:" + g.series, series: g.series, titles: t)) }
+            if !t.isEmpty { out.append(LibGroup(id: "series:" + g.key, series: g.series, titles: t, key: g.key, sub: g.sub, now: g.now)) }
         }
         flush()
         return out
@@ -213,6 +231,9 @@ struct LibraryRootView: View {
     private func matches(_ t: LibTitle) -> Bool {
         query.isEmpty || t.name.localizedCaseInsensitiveContains(query) || t.author.localizedCaseInsensitiveContains(query)
     }
+
+    /// A search shows every match, folded series included.
+    private func isOpen(_ g: LibGroup) -> Bool { g.series.isEmpty || !query.isEmpty || store.openSeries.contains(g.key) }
 
     var body: some View {
         NavigationStack(path: $path) {
@@ -248,7 +269,10 @@ struct LibraryRootView: View {
             }
             ForEach(store.blocks(matches)) { g in
                 Section {
-                    ForEach(g.titles) { t in
+                    if !g.series.isEmpty {
+                        SeriesHeader(store: store, g: g, open: isOpen(g), fixed: !query.isEmpty)
+                    }
+                    ForEach(isOpen(g) ? g.titles : []) { t in
                         TitleRow(store: store, t: t) { path.append(t) }
                             .swipeActions(edge: .trailing, allowsFullSwipe: false) {
                                 Button(role: .destructive) { store.act("delete", t.id) } label: { Label(store.str("del", "Delete"), systemImage: "trash") }
@@ -261,8 +285,6 @@ struct LibraryRootView: View {
                                 }.tint(.yellow)
                             }
                     }
-                } header: {
-                    if !g.series.isEmpty { Text(g.series) }
                 }
             }
             if !store.empty.isEmpty && query.isEmpty {
@@ -278,11 +300,16 @@ struct LibraryRootView: View {
                 if query.isEmpty && !store.pinned.isEmpty { PinnedRow(store: store) }
                 if query.isEmpty && !store.folders.isEmpty { FolderList(store: store) }
                 ForEach(store.blocks(matches)) { g in
-                    if !g.series.isEmpty { Text(g.series).font(.headline).padding(.horizontal) }
-                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 108, maximum: 160), spacing: 16, alignment: .top)], spacing: 20) {
+                    if !g.series.isEmpty {
+                        SeriesHeader(store: store, g: g, open: isOpen(g), fixed: !query.isEmpty)
+                            .padding(.horizontal, 14).padding(.vertical, 8)
+                            .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 12))
+                            .padding(.horizontal)
+                    }
+                    if isOpen(g) { LazyVGrid(columns: [GridItem(.adaptive(minimum: 108, maximum: 160), spacing: 16, alignment: .top)], spacing: 20) {
                         ForEach(g.titles) { t in TitleTile(store: store, t: t) }
                     }
-                    .padding(.horizontal)
+                    .padding(.horizontal) }
                 }
                 if !store.empty.isEmpty && query.isEmpty {
                     Text(store.empty).foregroundStyle(.secondary).frame(maxWidth: .infinity).padding(.top, 40)
@@ -317,6 +344,11 @@ struct LibraryRootView: View {
                     ForEach(store.sorts, id: \.self) { c in Text(c.l).tag(c.v) }
                 }
                 .pickerStyle(.menu)
+                if !store.seriesKeys.isEmpty {
+                    Divider()
+                    Button { store.setSeries(store.seriesKeys, open: true) } label: { Label(store.str("expandAll", "Expand all series"), systemImage: "rectangle.expand.vertical") }
+                    Button { store.setSeries(store.seriesKeys, open: false) } label: { Label(store.str("collapseAll", "Collapse all series"), systemImage: "rectangle.compress.vertical") }
+                }
             } label: {
                 Image(systemName: "line.3.horizontal.decrease.circle")
             }
@@ -388,6 +420,43 @@ struct FolderList: View {
     }
 }
 
+/// A series in one row: stacked covers, size, and the volume you are on. A tap
+/// folds or unfolds its volumes.
+@available(iOS 16.0, *)
+struct SeriesHeader: View {
+    @ObservedObject var store: LibraryStore
+    let g: LibGroup
+    let open: Bool
+    let fixed: Bool          // searching: matches always show
+    var body: some View {
+        Button { if !fixed { store.setSeries([g.key], open: !open) } } label: {
+            HStack(spacing: 14) {
+                ZStack(alignment: .topLeading) {
+                    ForEach(Array(g.titles.prefix(3).enumerated()).reversed(), id: \.offset) { i, t in
+                        CoverView(t: t, height: 60).offset(x: CGFloat(i) * 8, y: CGFloat(i) * 5)
+                    }
+                }
+                .frame(width: 58, height: 72, alignment: .topLeading)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(g.series).font(.headline).lineLimit(2)
+                    Text(g.sub).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                    if !g.now.isEmpty { Text(g.now).font(.caption).foregroundStyle(.tint).lineLimit(1) }
+                }
+                Spacer(minLength: 0)
+                if !fixed {
+                    Image(systemName: "chevron.right").font(.footnote.weight(.semibold)).foregroundStyle(.secondary)
+                        .rotationEffect(.degrees(open ? 90 : 0))
+                }
+            }
+            .padding(.vertical, 4)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(g.series + ", " + g.sub)
+        .accessibilityValue(fixed ? "" : (open ? "expanded" : "collapsed"))
+    }
+}
+
 /// Cover art, or a letter tile when the title has none.
 struct CoverView: View {
     let t: LibTitle
@@ -398,6 +467,7 @@ struct CoverView: View {
                 Image(uiImage: img).resizable().scaledToFill()
             } else {
                 ZStack {
+                    Color(.secondarySystemGroupedBackground)   // solid: series covers overlap
                     Color(.tertiarySystemFill)
                     Text(String(t.name.prefix(1))).font(.system(size: height * 0.3, weight: .bold)).foregroundStyle(.secondary)
                 }
@@ -418,7 +488,7 @@ struct TitleTile: View {
         VStack(alignment: .leading, spacing: 6) {
             Button { store.act("open", t.id) } label: { CoverView(t: t, height: 156) }
                 .buttonStyle(.plain)
-            Text(t.name).font(.subheadline.weight(.semibold)).lineLimit(2)
+            Text(t.label).font(.subheadline.weight(.semibold)).lineLimit(2)
             if !t.author.isEmpty { Text(t.author).font(.caption).foregroundStyle(.secondary).lineLimit(1) }
             if t.progress > 0 { ProgressView(value: Double(t.progress), total: 100).tint(.green) }
         }
@@ -438,7 +508,7 @@ struct TitleRow: View {
                 HStack(spacing: 4) {
                     if t.pinned { Image(systemName: "pin.fill").font(.caption).foregroundStyle(.yellow) }
                     if t.want { Image(systemName: "heart.fill").font(.caption).foregroundStyle(.pink) }
-                    Text(t.name).font(.headline).lineLimit(2)
+                    Text(t.label).font(.headline).lineLimit(2)
                 }
                 if !t.author.isEmpty { Text(t.author).font(.subheadline).foregroundStyle(.secondary) }
                 HStack(spacing: 6) {
@@ -501,11 +571,6 @@ struct TitleMenu: View {
         if t.canReadingBook {
             Button { store.act("reading", t.id) } label: {
                 Label(store.str("readingBook", "Reading book"), systemImage: t.readingBook ? "star.fill" : "star")
-            }
-        }
-        if t.canListeningBook {
-            Button { store.act("listening", t.id) } label: {
-                Label(store.str("listeningBook", "Listening book"), systemImage: t.listeningBook ? "headphones.circle.fill" : "headphones")
             }
         }
         Button { store.act("move", t.id) } label: { Label(store.str("move", "Move") + "…", systemImage: "folder") }

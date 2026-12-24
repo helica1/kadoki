@@ -101,14 +101,17 @@
       want: !!t.wantToRead,
       readingBook: !!t.readingBook,
       canReadingBook: !!(window.KADOKI_DUO && window.duoReading && a.epub),
-      listeningBook: !!t.listeningBook,
-      canListeningBook: !!(window.KADOKI_DUO && window.duoReading?.setListeningBook && a.audiobook),
       cloud: !!t.cloudOnly,
       summary: blurb ? ((lang === 'ja' ? blurb.ja : blurb.en) || []) : [],
       tags: blurb ? (((lang === 'ja' ? blurb.tags_ja : blurb.tags_en) || []).slice(0, 4)) : [],
       canSummarize: !!(a.epub && window.libraryBlurb && window.ai?.isEnabled?.()),
       icloud: await icloudState(t),
     };
+  }
+
+  function nowLine(g) {
+    const now = window.kadokiSeries?.currentOf(g.titles);
+    return now ? T('lib.series_now', 'Now:') + ' ' + seriesShortName(now, g.name) : '';
   }
 
   async function describe() {
@@ -131,7 +134,8 @@
     // All titles at once: each cover decodes on its own (one after another,
     // a big library took a second or two to open).
     const groups = await Promise.all(groupSeries(shown).map(async (g) => g.type === 'series'
-      ? { series: seriesDisplayName(g.titles[0]?.name), titles: await Promise.all(g.titles.map(t => describeTitle(t, blurbs[t.id]))) }
+      ? { series: g.name, key: g.key, open: libSeriesOpen(g.key), now: nowLine(g),
+          sub: [g.titles.length + ' ' + T('lib.volumes', 'volumes')].concat(seriesTotals(g.titles)).join(' · '), titles: await Promise.all(g.titles.map(async t => ({ ...(await describeTitle(t, blurbs[t.id])), short: seriesShortName(t, g.name) }))) }
       : { series: '', titles: [await describeTitle(g.t, blurbs[g.t.id])] }));
     const pinned = cur ? [] : await Promise.all(all.filter(t => t.pinnedAt && !t.cloudOnly).slice(0, PIN_MAX).map(t => describeTitle(t, null)));
     return {
@@ -152,11 +156,12 @@
       blurbLang: libPref('LIB_BLURB_LANG', 'ja'),
       strings: {
         open: T('lib.open', 'Open'), pin: T('lib.pin', 'Pin'), unpin: T('lib.unpin', 'Unpin'),
-        want: T('lib.want', 'Want to read'), readingBook: T('lib.reading_book', 'Reading book'), listeningBook: T('lib.listening_book', 'Listening book'),
+        want: T('lib.want', 'Want to read'), readingBook: T('lib.reading_book', 'Reading book'),
         move: T('lib.move', 'Move'), stats: T('lib.stats', 'Stats'), edit: T('lib.edit', 'Edit'),
         del: T('lib.delete', 'Delete'), delConfirm: T('lib.delete_confirm', 'Remove this title from your library?'), summarize: T('lib.summarize', 'Summarize'), newSummary: T('lib.new_summary', 'New summary'),
         newTitle: T('lib.new_title', 'New title').replace(/^[+＋]\s*/, ''), importFolder: T('lib.import_folder', 'Import folder'), importTtu: T('lib.import_ttu', 'Import ッツ backup'),
         newFolder: T('lib.new_folder', 'New folder'), list: T('lib.view_list', 'List'), gallery: T('lib.view_gallery', 'Gallery'),
+        expandAll: T('lib.expand_all', 'Expand all series'), collapseAll: T('lib.collapse_all', 'Collapse all series'),
         show: T('lib.show', 'Show'), sort: T('lib.sort', 'Sort'), library: T('lib.library', 'Library'),
         noSummary: window.ai?.isEnabled?.() ? T('lib.summary_none', 'No summary yet.') : T('lib.summary_ai_off', 'Enable the AI assistant in Preferences to get summaries.'),
         cloud: '☁ In cloud — tap to download',
@@ -180,7 +185,6 @@
       case 'pin': await togglePinTitle(t); break;
       case 'want': await toggleWantToRead(t); break;
       case 'reading': await toggleReadingBook(t); break;
-      case 'listening': await window.toggleListeningBook(t); break;
       case 'move': openMoveSheet([id]); break;
       case 'stats': window.openTitleStats(id); break;
       case 'edit': openTitleEdit(id); break;
@@ -200,6 +204,9 @@
         try { if (t && t.syncId && window.driveIndex) await window.driveIndex.dismiss(t.syncId); } catch (_) {}
         try { await window.titleStore.remove(id); } catch (_) {}
         break;
+      // The screen has already folded / unfolded it: only remember the choice.
+      case 'seriesOpen': for (const k of JSON.parse(arg)) libSetSeriesOpen(k, true); return '';
+      case 'seriesClose': for (const k of JSON.parse(arg)) libSetSeriesOpen(k, false); return '';
       case 'folder': libSetCurFolder(arg || ''); break;
       case 'folderSheet': openFolderSheet(arg); break;
       case 'newFolder': openNewFolderSheet(); break;

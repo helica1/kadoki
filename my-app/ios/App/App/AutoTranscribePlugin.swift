@@ -440,7 +440,7 @@ final class TranscribeJob: @unchecked Sendable {
         let lead = fedThroughMs - targetMs
         if thermal == .critical ||
             (thermal == .serious && lead >= TranscribeJob.seriousParkLeadMs) ||
-            (ProcessInfo.processInfo.isLowPowerModeEnabled && !charging) {
+            (ProcessInfo.processInfo.isLowPowerModeEnabled && !charging && lead >= 180_000) {
             cancel(forPower: true)
         }
     }

@@ -816,6 +816,7 @@ async function autoRestoreFromTitles() {
     if (typeof window.rehydrateTitleCachePaths === 'function') {
       try { t = await window.rehydrateTitleCachePaths(t) || t; } catch (e) {}
     }
+    try { await window.migrateRenamedPlace?.(t); } catch (_) {}
     const a = t.attachments || {};
     debugLog(`autoRestoreFromTitles → "${t.name}" (id=${t.id})`);
     // Seed the never-regress FURTHEST audio mark from the service's durable
@@ -5375,6 +5376,7 @@ window._bootstrapAutoSrtCards = function (titleId, cues, audioPath) {
     window._computeSrtPages(budget);
     window._lastRenderedPageIdx = -1;
     window._srtAutoLive = titleId;
+    window._loadedContentTitleId = titleId;   // these cards are this title's (same stamp as loadTitleAsSrtCards)
     // Same wiring loadTitleAsSrtCards does — without this the play-state
     // mirror and card-end watcher never attach for bootstrapped titles.
     _ensureBgListenersForSrtCards();

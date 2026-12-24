@@ -352,6 +352,10 @@
     await load();
     const i = titles.findIndex(t => t.id === id);
     if (i < 0) return null;
+    // Renamed: remember the name its saved audio place is stored under, until
+    // the next open moves it (index.html migrateRenamedPlace).
+    const was = titles[i].name;
+    if (patch && typeof patch.name === 'string' && was && patch.name !== was && !titles[i].posName) patch = { ...patch, posName: was };
     titles[i] = { ...titles[i], ...patch, attachments: { ...titles[i].attachments, ...(patch?.attachments || {}) } };
     await persist();
     return titles[i];

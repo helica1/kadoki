@@ -227,6 +227,7 @@
     if (a.epub && m.rareShare == null && window.wordFreq?.available?.() && !m.freqTried) return true;
     if (a.audiobook && !a.audiobook.isVideo && !(m.durationMs > 0)) return true;
     if (a.epub && !t.author && !m.authorTried) return true;
+    if (a.epub && !m.seriesTried) return true;   // series.js: EPUB series metadata
     return false;
   }
 
@@ -243,7 +244,7 @@
       } catch (_) {}
     }
     // Book text: chars, difficulty, excerpt, author.
-    if (a.epub && (!(meta.chars > 0) || (!t.author && !meta.authorTried))) {
+    if (a.epub && (!(meta.chars > 0) || (!t.author && !meta.authorTried) || !meta.seriesTried)) {
       const cp = await epubCachePath(t);
       if (cp) {
         try {
@@ -268,13 +269,18 @@
           }
           meta.localDifficulty = difficultyFrom(meta);
           meta.profileV = PROFILE_V;
-          if (!t.author && window.importPairing?.readEpubMeta) {
+          if ((!t.author || !meta.seriesTried) && window.importPairing?.readEpubMeta) {
             const em = await window.importPairing.readEpubMeta(cp);
-            if (em?.author) patch.author = em.author;
+            if (em?.author && !t.author) patch.author = em.author;
             if (em?.title && !meta.epubTitle) meta.epubTitle = em.title;
+            if (em) {
+              if (em.series) { meta.series = em.series; meta.seriesIndex = em.seriesIndex; }
+              meta.seriesTried = true;
+            }
           }
         } catch (_) {}
         meta.authorTried = true;
+        meta.seriesTried = true;   // once per title, even when the OPF can't be read
       }
     }
     meta.metaAt = Date.now();

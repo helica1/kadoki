@@ -90,6 +90,7 @@ public class BackgroundAudioPlugin: CAPPlugin, CAPBridgedPlugin {
         CAPPluginMethod(name: "handoffGet",        returnType: CAPPluginReturnPromise),
         CAPPluginMethod(name: "handoffServeResult", returnType: CAPPluginReturnPromise),
         CAPPluginMethod(name: "clearSavedPosition", returnType: CAPPluginReturnPromise),
+        CAPPluginMethod(name: "setSeriesNext",      returnType: CAPPluginReturnPromise),
         CAPPluginMethod(name: "videoSurface",       returnType: CAPPluginReturnPromise),
         CAPPluginMethod(name: "videoSubs",          returnType: CAPPluginReturnPromise),
         CAPPluginMethod(name: "videoFrame",         returnType: CAPPluginReturnPromise),
@@ -666,6 +667,16 @@ public class BackgroundAudioPlugin: CAPPlugin, CAPBridgedPlugin {
     private var lastStopAt: TimeInterval = 0
     private var lastStopHadPlayer = false
     private var lastStopWasPlaying = false
+    // Series auto-continue (series.js). When the current book has a next volume
+    // with audio, EOF keeps the audio session up and holds a background task so
+    // JS can open that volume and play() it with the phone locked — a backgrounded
+    // app can't re-activate a non-mixable session once it went down. Released
+    // after seriesHandoffWindow if nothing starts (battery audit: a finished book
+    // must not keep the app resident).
+    private var seriesNextArmed = false
+    private var seriesHandoffUntil: TimeInterval = 0
+    private var seriesBgTask: UIBackgroundTaskIdentifier = .invalid
+    private static let seriesHandoffWindow: TimeInterval = 45
     // Scrub session (reader drag-scrub): grains are short audible slices at
     // the finger position. scrubGen cancels a grain's scheduled fade-out/
     // pause when a newer grain (or scrubEnd) supersedes it.
@@ -727,7 +738,7 @@ public class BackgroundAudioPlugin: CAPPlugin, CAPBridgedPlugin {
     private func installInterruptionTestHooks() {
         let center = CFNotificationCenterGetDarwinNotifyCenter()
         let me = Unmanaged.passUnretained(self).toOpaque()
-        for name in ["intBegan", "intEnded", "intStale"] {
+        for name in ["intBegan", "intEnded", "intStale", "nearEnd"] {
             CFNotificationCenterAddObserver(center, me, { _, obs, cfName, _, _ in
                 guard let obs = obs, let n = cfName?.rawValue as String? else { return }
                 let plugin = Unmanaged<BackgroundAudioPlugin>.fromOpaque(obs).takeUnretainedValue()
@@ -749,6 +760,8 @@ public class BackgroundAudioPlugin: CAPPlugin, CAPBridgedPlugin {
             post(.began, 0)
         case "intEnded":
             post(.ended, AVAudioSession.InterruptionOptions.shouldResume.rawValue)
+        case "nearEnd":   // series auto-continue test: jump to 8 s before EOF
+            if let p = player, p.duration > 10 { p.currentTime = p.duration - 8; seekGeneration += 1 }
         case "intStale":
             lastStartActivateAt = Date().timeIntervalSince1970
             player?.pause()   // knocked over right after our start
@@ -938,10 +951,58 @@ public class BackgroundAudioPlugin: CAPPlugin, CAPBridgedPlugin {
         stopPositionTimer()
         emitState(playing: false)
         postLiveTick(ms: Int((player?.currentTime ?? 0) * 1000), playing: false)   // watch must stop too
-        self.notifyListeners("ended", data: [:])
+        // ts: JS must never auto-start the next volume from an event that thawed
+        // out of a suspended WebView long after the book ended.
+        self.notifyListeners("ended", data: ["ts": Int(Date().timeIntervalSince1970 * 1000)])
         updateNowPlaying()
+        if seriesNextArmed {
+            beginSeriesHandoff()
+            return
+        }
         do { try AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation) }
         catch { NSLog("[BackgroundAudio] EOF session deactivate failed: \(error.localizedDescription)") }
+    }
+
+    /// EOF with a next volume waiting: keep the session + process alive briefly.
+    /// Caller runs on main.
+    private func beginSeriesHandoff() {
+        endSeriesHandoff()
+        seriesHandoffUntil = Date().timeIntervalSince1970 + Self.seriesHandoffWindow
+        seriesBgTask = UIApplication.shared.beginBackgroundTask(withName: "kadoki.seriesNext") { [weak self] in
+            self?.endSeriesHandoff(deactivateIfIdle: true)
+        }
+        NSLog("[BackgroundAudio] series handoff: holding session for next volume")
+        let until = seriesHandoffUntil
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.seriesHandoffWindow) { [weak self] in
+            guard let self = self, self.seriesHandoffUntil == until else { return }   // a play() already took over
+            NSLog("[BackgroundAudio] series handoff: nothing started — releasing session")
+            self.endSeriesHandoff(deactivateIfIdle: true)
+        }
+    }
+
+    /// Close the handoff window. deactivateIfIdle: the next volume never
+    /// started, so release the session as a normal EOF would have.
+    private func endSeriesHandoff(deactivateIfIdle: Bool = false) {
+        let run = { [weak self] in
+            guard let self = self else { return }
+            let wasOpen = self.seriesHandoffUntil > 0
+            self.seriesHandoffUntil = 0
+            if deactivateIfIdle && wasOpen && !(self.player?.isPlaying ?? false) {
+                do { try AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation) }
+                catch { NSLog("[BackgroundAudio] handoff session deactivate failed: \(error.localizedDescription)") }
+            }
+            if self.seriesBgTask != .invalid {
+                UIApplication.shared.endBackgroundTask(self.seriesBgTask)
+                self.seriesBgTask = .invalid
+            }
+        }
+        if Thread.isMainThread { run() } else { DispatchQueue.main.async(execute: run) }
+    }
+
+    @objc func setSeriesNext(_ call: CAPPluginCall) {
+        let on = call.getBool("armed") ?? false
+        DispatchQueue.main.async { [weak self] in self?.seriesNextArmed = on }
+        call.resolve()
     }
 
     /// The last durably-saved {url, ms} — readable even with no live player
@@ -1209,7 +1270,7 @@ public class BackgroundAudioPlugin: CAPPlugin, CAPBridgedPlugin {
         seekGeneration += 1      // …and any seek still waiting out its fade
         stopRateRamp()
         // call.getInt/getDouble — getDouble is reliable for fractional JSON Numbers.
-        let startMs = call.getDouble("startMs") ?? 0
+        var startMs = call.getDouble("startMs") ?? 0
         // JS's rate is authoritative for a fresh play: it's computed for the
         // mode/title being started. (Substituting the pre-remote screen rate here
         // played a newly switched-to listening book at the old READ speed.)
@@ -1234,10 +1295,14 @@ public class BackgroundAudioPlugin: CAPPlugin, CAPBridgedPlugin {
                   autoStart ? "playing" : "loaded PAUSED",
                   (lastStopHadPlayer && now - lastStopAt < 60) ? 1 : 0, lastStopWasPlaying ? 1 : 0, uiVisible ? 1 : 0)
         }
+        // Smart rewind for a launch that really plays; a paused one keeps the
+        // exact place (JS rewinds on the next play).
+        if autoStart { startMs = max(0, startMs - (call.getDouble("launchRewindMs") ?? 0)) }
         // Lazy activation (the session is deactivated on stop). NOT for a paused
         // restore: an active non-mixable .playback session would silence another
         // app's audio (music at night) for a book nobody asked to play.
         if autoStart { ensureSessionActive() }
+        if seriesHandoffUntil > 0 { endSeriesHandoff() }   // the next volume took over the session
 
         // Accept both bare paths and file:// URIs.
         let url: URL
@@ -1432,6 +1497,9 @@ public class BackgroundAudioPlugin: CAPPlugin, CAPBridgedPlugin {
         // the session meanwhile.
         let deactivate: () -> Void = { [weak self] in
             guard let self = self, self.player == nil else { return }
+            // Series handoff: the next volume's title load stop()s us right before
+            // its play() — keep the session so that play works while locked.
+            if self.seriesHandoffUntil > Date().timeIntervalSince1970 { return }
             do { try AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation) }
             catch { NSLog("[BackgroundAudio] session deactivate failed: \(error.localizedDescription)") }
         }

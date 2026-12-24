@@ -11,11 +11,7 @@
 // switch — they only expand. With no reading book, unfolding switches the
 // current title to READ mode.
 //
-// The mirror: one title can be flagged as the listening book
-// (title.listeningBook). Folding the phone closed while READ mode is showing
-// switches to the listening book in AUDIO mode at its saved place (no
-// autoplay). Folding while already in AUDIO mode never switches, so audio you
-// are listening to is never interrupted. One title may be both.
+// Folding the phone closed never switches anything (user rule 2026-12-23).
 (function () {
   'use strict';
 
@@ -29,44 +25,8 @@
     const list = (await window.titleStore?.list?.()) || [];
     return list.find(t => t.readingBook && t.attachments?.epub) || null;
   }
-  let cachedListen = null;  // listening-book record
-  async function listeningTitle() {
-    const list = (await window.titleStore?.list?.()) || [];
-    return list.find(t => t.listeningBook && t.attachments?.audiobook) || null;
-  }
   function refreshCache() {
     readingTitle().then(t => { cached = t; }).catch(() => {});
-    listeningTitle().then(t => { cachedListen = t; }).catch(() => {});
-  }
-
-  // Folding closed while reading → the listening book in AUDIO mode.
-  let foldBusy = false;
-  let lastFoldAt = 0;
-  async function onFold() {
-    const now = Date.now();
-    if (foldBusy || now - lastFoldAt < 3000) return;
-    if (!window.KADOKI_DUO || window._titleSwitchInFlight) return;
-    if (!document.body.classList.contains('mode-read')) return;
-    lastFoldAt = now;
-    foldBusy = true;
-    try {
-      const lt = cachedListen || await listeningTitle();
-      if (!lt) return;
-      if (lt.id === window._activeTitleId) {
-        window.setShellMode?.('audio');
-        return;
-      }
-      const fresh = await Promise.all([
-        window.titleStore.setMode?.(lt.id, 'audio')?.catch?.(() => {}),
-        window.titleStore.get?.(lt.id),
-      ]).then(r => r[1]).catch(() => null);
-      await window.loadTitleFromLibrary?.(Object.assign({}, fresh || lt, { lastMode: 'audio' }));
-    } catch (e) {
-      try { window.debugLog?.('[duo-reading] fold switch failed: ' + (e?.message || e)); } catch (_) {}
-    } finally {
-      foldBusy = false;
-      refreshCache();
-    }
   }
 
   // Would an unfold right now switch titles? Checked synchronously so the
@@ -130,8 +90,6 @@
     // a scrub, swipe or speed drag (a fold once scrubbed the new title).
     if (s !== lastStatus || (s === 1 && angle >= OPEN_ANGLE)) window._kFoldGuardUntil = Date.now() + 2500;
     if (s !== lastStatus && s === 1) refreshCache();
-    // Open (partly or fully) → closed: the phone was folded.
-    if (s === 1 && (lastStatus === 2 || lastStatus === 3)) onFold();
     lastStatus = s;
     if (s === 1 && angle < OPEN_ANGLE) { armed = true; return; }
     if (armed && (s === 2 || s === 3 || (s === 1 && angle >= OPEN_ANGLE))) {
@@ -164,16 +122,5 @@
     refreshCache();
   }
 
-  async function setListeningBook(id, on) {
-    const ts = window.titleStore;
-    if (!ts) return;
-    if (on) {
-      const others = ((await ts.list()) || []).filter(t => t.listeningBook && t.id !== id).map(t => t.id);
-      if (others.length) await ts.updateMany(others, { listeningBook: null });
-    }
-    await ts.update(id, { listeningBook: on ? Date.now() : null });
-    refreshCache();
-  }
-
-  window.duoReading = { setReadingBook, readingTitle, setListeningBook, listeningTitle };
+  window.duoReading = { setReadingBook, readingTitle };
 })();

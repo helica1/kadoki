@@ -435,6 +435,7 @@
   // this window are ignored so a double-tap can't race the first call
   // (which used to produce the "tap twice to switch" UX).
   let _switchInFlight = false;
+  let _switchTid = null;   // title the running switch was started for
   // Generation counter so a tab tap during the audio-reentry dialog
   // can SUPERSEDE the prior switch's async block. Without this the
   // old block would resume after the dialog dismiss and override the
@@ -646,7 +647,13 @@
       _switchInFlight = false;
       window._reentryDismissedByTab = true;
     }
-    if (_switchInFlight) return;
+    if (_switchInFlight) {
+      if (!(opts && opts.titleOpen) || _switchTid === (window._activeTitleId || null)) return;
+      // A title open always wins: dropping it left the previous title's mode
+      // (and audio) running under the new one.
+      _switchGen++;
+      _switchInFlight = false;
+    }
     currentMode = inferActiveMode();
     if (mode === currentMode) {
       // Same mode — normally a no-op. BUT a TITLE OPEN can swap the underlying
@@ -671,6 +678,7 @@
       return;
     }
     _switchInFlight = true;
+    _switchTid = window._activeTitleId || null;
     _switchGen++;
     const myGen = _switchGen;
 

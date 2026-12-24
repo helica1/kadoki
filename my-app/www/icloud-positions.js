@@ -3,12 +3,13 @@
 //
 // Each device writes ONLY its own file, Library/<syncId>/state/<deviceId>.json,
 // so two devices never edit the same file and iCloud has no conflicts to
-// resolve. Other devices read those files and adopt a position only when it is
-// FURTHER ON (user rule: forward-only; never lose the user's place):
-//   • a Title that isn't open here → its saved positions move forward silently;
-//   • the Title that's open here → nothing moves; if another device is further
-//     on, a small "Jump there?" offer appears instead;
-//   • opening a Title (loadTitleFromLibrary) pulls its positions first.
+// resolve. Other devices read those files, but a place saved HERE is never
+// moved by them (user rule 2026-12-23: ask first — going back on purpose used
+// to be undone on the next open):
+//   • a Title with no place of its own on this device → starts at the other
+//     device's place;
+//   • any other Title → nothing moves; once it is open, a small "Jump there?"
+//     offer appears if another device is further on.
 //
 // What syncs: audio resume (ms), read-mode line (chunk index — content-derived,
 // identical across devices for the same EPUB; skipped for auto-generated
@@ -166,13 +167,14 @@
     return true;
   }
 
-  /** Move a closed Title's saved positions forward. Never backward. */
+  /** Give a Title that has no saved place on this device the other device's.
+   *  A place that exists here is never touched — maybeOffer asks instead. */
   async function adoptForward(title, best) {
     const changed = [];
     const dn = title.name || '';
     if (best.audio && dn) {
       const localMs = parseInt(await prefGet(AUDIO_POS + dn), 10) || 0;
-      if (best.audio.ms > localMs) {
+      if (!(localMs > 0) && best.audio.ms > 0) {
         await prefSet(AUDIO_POS + dn, best.audio.ms);
         if (best.audio.chunkIdx >= 0) await prefSet(AUDIO_CHUNK + dn, best.audio.chunkIdx);
         if (best.audio.ts > 0) await prefSet(AUDIO_TS + dn, best.audio.ts);   // when it was last heard (smart rewind)
@@ -182,7 +184,7 @@
     const en = title.attachments?.epub?.name;
     if (best.read && en) {
       const localCi = parseInt(await prefGet(READ_BM + en), 10);
-      if (best.read.chunkIdx > (Number.isFinite(localCi) ? localCi : -1)) {
+      if (!Number.isFinite(localCi) || localCi < 0) {
         await prefSet(READ_BM + en, String(best.read.chunkIdx));
         changed.push('read ' + localCi + '→' + best.read.chunkIdx);
       }
@@ -190,15 +192,15 @@
     if (best.card) {
       const lc = typeof title.lastCardIndex === 'number' ? title.lastCardIndex : 0;
       const lms = Number.isFinite(title.lastCardMs) ? title.lastCardMs : null;
-      const ahead = (Number.isFinite(best.card.ms) && lms != null) ? best.card.ms > lms : best.card.index > lc;
-      if (ahead) {
+      if (!(lc > 0) && !(lms > 0) && best.card.index > 0) {
         const patch = { lastCardIndex: best.card.index };
         if (Number.isFinite(best.card.ms)) patch.lastCardMs = best.card.ms;
         await ts().update(title.id, patch);
         changed.push('card ' + lc + '→' + best.card.index + (Number.isFinite(best.card.ms) ? ' @' + fmtMs(best.card.ms) : ''));
       }
     }
-    if (best.furthestMs && window.bookmarks?.updateFurthest) { try { window.bookmarks.updateFurthest(title.id, best.furthestMs); } catch (_) {} }
+    // The other device's furthest mark is NOT merged into ours: ours is also a
+    // recovery floor, so merging it moved the place without asking.
     if (changed.length) log('adopted for ' + title.name + ': ' + changed.join(', '));
     return changed.length > 0;
   }
@@ -243,7 +245,6 @@
   }
 
   async function maybeOffer(title, best) {
-    if (best.furthestMs && window.bookmarks?.updateFurthest) { try { window.bookmarks.updateFurthest(title.id, best.furthestMs); } catch (_) {} }
     const readMode = document.body.classList.contains('mode-read');
     const cardMode = document.body.classList.contains('mode-card');
     let offer = null;
@@ -252,6 +253,8 @@
     const rc = liveReadChunk(title);
     if (cardMode && best.card && Number.isFinite(best.card.ms) && cms != null && best.card.ms >= cms + AHEAD_AUDIO_MS) {
       offer = { kind: 'card', who: best.card.who, key: 'c' + Math.floor(best.card.ms / 10000), label: fmtMs(best.card.ms) + ' (' + T('icloud.here', 'here') + ' ' + fmtMs(cms) + ')' };
+    } else if (cardMode && title.attachments?.deck && best.card && Number.isFinite(window.currentCardIndex) && best.card.index > window.currentCardIndex) {
+      offer = { kind: 'card', byIndex: true, who: best.card.who, key: 'i' + best.card.index, label: (best.card.index + 1) + ' (' + T('icloud.here', 'here') + ' ' + (window.currentCardIndex + 1) + ')' };
     } else if (readMode && best.read && rc != null && best.read.chunkIdx >= rc + AHEAD_READ_CHUNKS) {
       offer = { kind: 'read', who: best.read.who, key: 'r' + best.read.chunkIdx, label: T('icloud.ahead_read', 'Further on in the book') };
     } else if (best.audio && ams != null && best.audio.ms >= ams + AHEAD_AUDIO_MS) {
@@ -303,7 +306,7 @@
         await window.jumpAudioToMs(best.audio.ms);
         log('jumped audio to ' + fmtMs(best.audio.ms) + ' (from ' + offer.who + ')');
       } else if (offer.kind === 'card' && best.card) {
-        const ci = cardAtMs(best.card.ms);
+        const ci = offer.byIndex ? Math.min(best.card.index, (window.allNotes?.length || 1) - 1) : cardAtMs(best.card.ms);
         if (ci < 0) { try { window.showToast?.(T('icloud.not_transcribed', 'This device hasn’t transcribed that far yet.'), 3000); } catch (_) {} return; }
         try { window.abMarkUserNav?.(); } catch (_) {}
         window.updateCardIndex?.(ci);
@@ -356,9 +359,17 @@
     return _pulling;
   }
 
+  // Once a just-opened Title has settled, ask if another device is further on.
+  // Twice, because the live place it is compared with can take a while to exist.
+  function offerSoon(id) {
+    for (const ms of [3000, 9000]) setTimeout(() => {
+      if (window._activeTitleId === id && !window._titleSwitchInFlight && !document.hidden) pullAll('opened');
+    }, ms);
+  }
+
   /**
-   * Called by loadTitleFromLibrary before a Title loads: bring its saved
-   * positions up to the furthest device. Bounded — a slow iCloud never holds
+   * Called by loadTitleFromLibrary before a Title loads: fill in a place if
+   * this device has none; otherwise only the offer afterwards. Bounded — a slow iCloud never holds
    * up the open for more than ~2.5 s.
    */
   async function beforeOpen(title) {
@@ -372,6 +383,7 @@
       pullSoon('reopen', 2500);
       return false;
     }
+    offerSoon(title.id);
     const work = (async () => {
       const best = await remoteBest(title);
       const fresh = (await ts().get(title.id)) || title;

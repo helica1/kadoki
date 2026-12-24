@@ -368,6 +368,7 @@
     .lib-series-name { font-weight:700; font-size:1rem; line-height:1.3; }
     .lib-series-sub { color:#9a9aa6; font-size:.78rem; margin-top:2px; }
     .lib-series-vols { display:flex; flex-direction:column; gap:8px; padding:0 10px 10px 18px; }
+    .lib-series-vols[hidden] { display:none; }
     .lib-series-vols .deck-item { border-color:#22222a; }
     .lib-series-vols .deck-item-content { padding:10px 12px; }
     .lib-vol-chips { display:flex; flex-wrap:wrap; gap:6px; margin-top:10px; }
@@ -2102,6 +2103,7 @@ body.dimmed .card-image {
   <script src="lookup-log.js"></script>
   <script src="watch.js"></script>
   <script src="bookmarks.js"></script>
+  <script src="series.js"></script><!-- automatic series detection + next in series (audio auto-continue, EPUB end pill) -->
   <!-- Pure-observer per-title session log (timeline/AI plan slice 1). Reads
        positions only; nothing in the restore pipeline reads from it. -->
   <script src="mode-coverage.js"></script>
@@ -2480,7 +2482,7 @@ body.dimmed .card-image {
               ${thumb}
               <div style="flex:1;min-width:0;">
                 <div style="display:flex;align-items:flex-start;gap:4px;">
-                  <div class="deck-name" style="margin:0;flex:1;min-width:0;">${title.pinnedAt ? '<span class="pin-mark" title="Pinned">✦</span>' : ''}${title.wantToRead ? '<span class="want-mark" title="Want to read">♥</span>' : ''}${escapeHtml(title.name || 'Untitled')}</div>
+                  <div class="deck-name" style="margin:0;flex:1;min-width:0;">${title.pinnedAt ? '<span class="pin-mark" title="Pinned">✦</span>' : ''}${title.wantToRead ? '<span class="want-mark" title="Want to read">♥</span>' : ''}${escapeHtml((seriesOf.get(title.id) ? seriesShortName(title, seriesOf.get(title.id).name) : title.name) || 'Untitled')}</div>
                 </div>
                 ${title.author ? `<div style="color:#9a9aa6;font-size:.8rem;margin-top:2px;">${escapeHtml(title.author)}</div>` : ''}
                 <div class="title-chips" style="display:flex;gap:6px;flex-wrap:wrap;margin:8px 0;">
@@ -2962,16 +2964,6 @@ body.dimmed .card-image {
         await populateLibrary();
       } catch (_) {}
     }
-    async function toggleListeningBook(title) {
-      try {
-        const cur = await window.titleStore.get(title.id);
-        const on = !(cur && cur.listeningBook);
-        await window.duoReading.setListeningBook(title.id, on);
-        window.showToast?.(on ? LT('lib.listening_set', 'Folding while reading opens this title in Audio') : LT('lib.listening_cleared', 'No longer the listening book'), 1800);
-        await populateLibrary();
-      } catch (_) {}
-    }
-    window.toggleListeningBook = toggleListeningBook;
     function actionsRow(title, blurb, refresh, withMove) {
       const wrap = document.createElement('div');
       const row1 = document.createElement('div'); row1.className = 'lib-actions';
@@ -2989,9 +2981,6 @@ body.dimmed .card-image {
       row2.appendChild(mk((title.wantToRead ? '♥ ' : '♡ ') + LT('lib.want', 'Want to read'), () => toggleWantToRead(title), !!title.wantToRead));
       if (window.KADOKI_DUO && window.duoReading && title.attachments?.epub) {
         row2.appendChild(mk((title.readingBook ? '★ ' : '☆ ') + LT('lib.reading_book', 'Reading book'), () => toggleReadingBook(title), !!title.readingBook));
-      }
-      if (window.KADOKI_DUO && window.duoReading?.setListeningBook && title.attachments?.audiobook) {
-        row2.appendChild(mk((title.listeningBook ? '🎧 ' : '○ ') + LT('lib.listening_book', 'Listening book'), () => toggleListeningBook(title), !!title.listeningBook));
       }
       if (withMove) row2.appendChild(mk(LT('lib.move', 'Move'), () => openMoveSheet([title.id])));
       if (title.attachments?.epub && window.libraryBlurb && window.ai?.isEnabled?.()) {
@@ -3072,67 +3061,25 @@ body.dimmed .card-image {
       } catch (_) {}
       return '';
     }
-    function volumeOrder(title) {
-      const l = volumeLabel(title);
-      if (l === '上') return 1; if (l === '中') return 2; if (l === '下') return 3;
-      const n = parseInt(l, 10); return Number.isFinite(n) ? n : 99;
-    }
     const ID_BRACKET_RE = /[\[（(【][^\]）)】]*[A-Za-z0-9]{8,}[^\]）)】]*[\]）)】]/g;   // [B0…] ASIN / ISBN tags
-    // Everything BEFORE the first volume marker is the series name: "神の守り人 上
-    // 来訪編" and "神の守り人 下 帰還編" share "神の守り人"; "鹿の王1" → "鹿の王";
-    // "64（ロクヨン）上" keeps its 64. Leading "５．" / "[01] " numbering is dropped.
-    function seriesBase(name) {
-      let s = String(name || '').replace(/\.[^.]+$/, '').replace(ID_BRACKET_RE, ' ').replace(/\s+/g, ' ').trim();
-      s = s.replace(/^[_\s]+/, '').replace(/^\s*[\[（(]?\s*[0-9０-９]{1,2}\s*[\]）)．.、]\s*/, '');
-      const VOL = '(?:[上中下]巻?|第\\s*[0-9０-９一二三四五六七八九十]+\\s*[巻部集話]|vol(?:ume)?\\.?\\s*[0-9０-９]{1,3})';
-      let m = s.match(new RegExp('^(.*?[^\\s_\\-–—・:：（(\\[）)\\]])[\\s_\\-–—・:：（(\\[）)\\]]+' + VOL + '(?:[）)\\]]|(?=[\\s_\\-–—・:：])|$)'));
-      const fixParen = (b) => { const o = (b.match(/[（(]/g) || []).length, c = (b.match(/[）)]/g) || []).length; return o > c ? b + (b.includes('（') ? '）' : ')') : b; };
-      if (m && m[1].length >= 2) return fixParen(m[1].trim());
-      m = s.match(/^(.*?[^0-9０-９\s])[\s_\-–—・:：（(\[]*[0-9０-９]{1,2}\s*[）)\]]?\s*$/);   // trailing number: "鹿の王1", "鹿の王 3"
-      if (m && m[1].length >= 2) return fixParen(m[1].replace(/[\s_\-–—・:：（(\[]+$/, '').trim());
-      m = s.match(/^(.*?[^0-9０-９\s])[0-9０-９]{1,2}(?=[\s_\-–—・:：]+\S)/);   // number glued to the base, then a subtitle: "裏世界ピクニック３ ヤマノケハイ"
-      if (m && m[1].length >= 2) return fixParen(m[1].trim());
-      return s;
-    }
-    function seriesKeyOf(title) {
-      try {
-        const P = window.importPairing; if (!P) return '';
-        const s = P.norm(seriesBase(title.name || ''));
-        return s.length >= 2 ? s : '';
-      } catch (_) { return ''; }
-    }
-    function seriesDisplayName(name) { return seriesBase(name) || String(name || ''); }
-    function _seriesDisplayNameOld(name) {
-      let s = String(name || '').replace(/\.[^.]+$/, '').replace(ID_BRACKET_RE, ' ').replace(/\s+/g, ' ').trim();
-      s = s.replace(/^\s*[\[（(]\s*[0-9０-９]{1,2}\s*[\]）)]\s*/, '');                 // "[01] "
-      s = s.replace(/[\s_\-–—・:：]*第\s*[0-9０-９一二三四五六七八九十]+\s*[巻部集話]\s*$/, '');
-      s = s.replace(/[\s_\-–—・:：（(\[]*[上中下]\s*巻?\s*[）)\]]?\s*$/, '');
-      s = s.replace(/[\s_\-–—・:：（(\[]*(?:vol(?:ume)?\.?\s*)?[0-9０-９]{1,2}\s*[）)\]]?\s*$/i, '');
-      s = s.replace(/[\s_\-–—・:：]+$/, '').trim();
-      return s || String(name || '');
-    }
-    // Returns [{type:'title', t} | {type:'series', key, name, titles}] in the incoming order.
+    // Returns [{type:'title', t} | {type:'series', key, name, titles}] in the
+    // incoming order. The matching lives in series.js, shared with auto-next.
     function groupSeries(list) {
-      const byKey = new Map();
-      for (const t of list) { const k = seriesKeyOf(t); if (!k) continue; if (!byKey.has(k)) byKey.set(k, []); byKey.get(k).push(t); }
-      const isSeries = new Set();
-      for (const [k, arr] of byKey) {
-        if (arr.length < 2) continue;
-        const labels = new Set(arr.map(volumeLabel));
-        if (labels.size < 2) continue;   // same name twice = duplicates, not volumes
-        isSeries.add(k);
-      }
-      const out = [], done = new Set();
-      for (const t of list) {
-        const k = seriesKeyOf(t);
-        if (k && isSeries.has(k)) {
-          if (done.has(k)) continue;
-          done.add(k);
-          const vols = byKey.get(k).slice().sort((a, b) => volumeOrder(a) - volumeOrder(b) || (a.name || '').localeCompare(b.name || '', 'ja'));
-          out.push({ type: 'series', key: k, name: seriesDisplayName(vols[0].name), titles: vols });
-        } else out.push({ type: 'title', t });
-      }
-      return out;
+      return window.kadokiSeries ? window.kadokiSeries.groupList(list) : list.map(t => ({ type: 'title', t }));
+    }
+    // '' when the volumes are by different people (a lecture collection).
+    function seriesAuthor(vols) {
+      const k = (t) => String(t.author || '').replace(/[（(].*$/, '').split(/[,、]/)[0].replace(/\s+/g, '');
+      return vols.every(v => k(v) === k(vols[0])) ? (vols[0].author || '') : '';
+    }
+    // Series start collapsed; opening one is remembered.
+    function libSeriesOpen(key) { return libPref('LIB_SERIES_OPEN_' + key, '0') === '1'; }
+    function libSetSeriesOpen(key, on) { libSet('LIB_SERIES_OPEN_' + key, on ? '1' : '0'); }
+    // Volume name without the series name in front ("第7話: 過去はいらない").
+    function seriesShortName(title, seriesName) {
+      const n = String(title.name || '').replace(ID_BRACKET_RE, ' ').replace(/\s+/g, ' ').trim();
+      const cut = n.normalize('NFKC').startsWith(seriesName) ? [...n].slice([...seriesName].length).join('').replace(/^[\s:：・\-–—―]+/, '') : n;
+      return cut.length > 3 ? cut : n;   // "模倣犯 3" stays whole, not "3"
     }
     function seriesTotals(vols) {
       let ms = 0, ch = 0;
@@ -3168,16 +3115,24 @@ body.dimmed .card-image {
       const nm = document.createElement('div'); nm.className = 'lib-series-name'; nm.textContent = group.name;
       const sub = document.createElement('div'); sub.className = 'lib-series-sub';
       const bits = [group.titles.length + ' ' + LT('lib.volumes', 'volumes')].concat(seriesTotals(group.titles));
-      if (group.titles[0].author) bits.unshift(group.titles[0].author);
+      const by = seriesAuthor(group.titles);
+      if (by) bits.unshift(by);
       sub.textContent = bits.join(' · ');
-      txt.appendChild(nm); txt.appendChild(sub); head.appendChild(txt);
+      txt.appendChild(nm); txt.appendChild(sub);
+      const now = window.kadokiSeries?.currentOf(group.titles);
+      if (now) {
+        const c = document.createElement('div'); c.className = 'lib-series-sub';
+        c.style.cssText = 'white-space:nowrap;overflow:hidden;text-overflow:ellipsis;color:var(--accent-audio,#b794f6);';
+        c.textContent = LT('lib.series_now', 'Now:') + ' ' + seriesShortName(now, group.name);
+        txt.appendChild(c);
+      }
+      head.appendChild(txt);
       const chev = document.createElement('span'); chev.style.cssText = 'color:#8a8a96;font-size:1rem;flex:none;';
-      const openKey = 'LIB_SERIES_OPEN_' + group.key;
-      let open = libPref(openKey, '1') === '1';
+      let open = libSeriesOpen(group.key) || !!_libSel;
       chev.textContent = open ? '▾' : '▸';
       head.appendChild(chev);
       const vols = document.createElement('div'); vols.className = 'lib-series-vols'; vols.hidden = !open;
-      head.addEventListener('click', () => { open = !open; libSet(openKey, open ? '1' : '0'); vols.hidden = !open; chev.textContent = open ? '▾' : '▸'; try { window.kHaptic?.(); } catch (_) {} });
+      head.addEventListener('click', () => { open = !open; if (!_libSel) libSetSeriesOpen(group.key, open); vols.hidden = !open; chev.textContent = open ? '▾' : '▸'; try { window.kHaptic?.(); } catch (_) {} });
       box.appendChild(head); box.appendChild(vols);
       box._vols = vols;
       return box;
@@ -3191,7 +3146,7 @@ body.dimmed .card-image {
       if (cover) { const img = document.createElement('img'); img.className = 'lib-cover-big'; img.src = cover; img.alt = ''; img.addEventListener('click', (e) => { e.stopPropagation(); try { window.kHaptic?.(); } catch (_) {} loadTitleFromLibrary(cur); }); card.appendChild(img); }
       else { const av = document.createElement('div'); av.className = 'lib-avatar-big'; av.textContent = (group.name || '?').trim().charAt(0) || '?'; card.appendChild(av); }
       const h = document.createElement('h3'); h.textContent = group.name; card.appendChild(h);
-      if (vols[0].author) { const au = document.createElement('div'); au.className = 'lib-author'; au.textContent = vols[0].author; card.appendChild(au); }
+      if (seriesAuthor(vols)) { const au = document.createElement('div'); au.className = 'lib-author'; au.textContent = seriesAuthor(vols); card.appendChild(au); }
       const meta = document.createElement('div'); meta.className = 'lib-meta';
       const tb = [vols.length + ' ' + LT('lib.volumes', 'volumes')].concat(seriesTotals(vols));
       meta.innerHTML = tb.map(b => '<span>' + escapeHtml(b) + '</span>').join('') + (diffPipsHtml(libDifficulty(cur, blurbs[cur.id])) || '');
@@ -3773,6 +3728,31 @@ body.dimmed .card-image {
     // Sync title attachments back to the legacy per-deck pref keys so the
     // existing reading-mode + audiobook code paths keep working. For
     // deck-less titles the title name itself is the pseudo-deck namespace.
+    // The audio place is stored under the title's NAME. After a rename
+    // (titleStore.update keeps the old name in posName) bring it along, taking
+    // whichever name was listened to last.
+    async function migrateRenamedPlace(title) {
+      const from = title && title.posName, to = title && title.name;
+      if (!from || !to) return;
+      const P = window.Capacitor?.Plugins?.Preferences;
+      const get = async (k) => P ? (await P.get({ key: k })).value : localStorage.getItem(k);
+      const set = async (k, v) => P ? P.set({ key: k, value: String(v) }) : localStorage.setItem(k, String(v));
+      if (from !== to) {
+        const POS = 'READING_AUDIO_LAST_POS_', TS = 'READING_AUDIO_LAST_TS_', CH = 'READING_AUDIO_LAST_CHUNK_';
+        const oldMs = parseInt(await get(POS + from)) || 0, newMs = parseInt(await get(POS + to)) || 0;
+        const oldTs = parseInt(await get(TS + from)) || 0, newTs = parseInt(await get(TS + to)) || 0;
+        if (oldMs > 0 && (!(newMs > 0) || oldTs > newTs)) {
+          await set(POS + to, oldMs);
+          if (oldTs > 0) await set(TS + to, oldTs);
+          const ch = await get(CH + from);
+          if (ch != null && ch !== '') await set(CH + to, ch);
+        }
+      }
+      await window.titleStore.update(title.id, { posName: null });
+      title.posName = null;
+    }
+    window.migrateRenamedPlace = migrateRenamedPlace;
+
     async function syncTitleToLegacyPrefs(title) {
       const setP = async (k, v) => {
         if (window.Capacitor?.Plugins?.Preferences) {
@@ -4196,8 +4176,28 @@ body.dimmed .card-image {
     window.loadTitleFromLibrary = loadTitleFromLibrary; // bookmarks: cross-title jump
     // Thin wrapper so the overlay is shown/hidden around EVERY return path of
     // the (many-exit) inner function without re-indenting its whole body.
-    async function loadTitleFromLibrary(title) {
+    // Only the NEWEST open may change anything: every open takes a number and
+    // gives up once a later one has started. Without it a slow open (iCloud
+    // download, series advance) finished last and took over the screen.
+    let _openSeq = 0;
+    async function loadTitleFromLibrary(title, opts) {
+      const seq = ++_openSeq;
+      const current = () => seq === _openSeq;
+      const auto = !!(opts && opts.auto);   // series: the old volume has already ended
       showTitleOpenOverlay(title && title.name);
+      if (title && window._activeTitleId && title.id !== window._activeTitleId && !window._titleSwitchInFlight) {
+        // Leaving a title: silence it at once (user rule 2026-12-23), then save
+        // exactly where it was while it still owns the position mirrors.
+        const bg = window.Capacitor?.Plugins?.BackgroundAudio;
+        if (!auto) {
+          try { if (window._bgPlaying || window.Capacitor?.getPlatform?.() === 'ios') bg?.pause?.({ fadeMs: 60 })?.catch?.(() => {}); } catch (_) {}
+          try { window.stopCardAudio?.(); } catch (_) {}
+        }
+        try { window.flushReadPosition?.(); } catch (_) {}
+        try { window.flushAudioPositionNow?.(); } catch (_) {}
+        try { await Promise.race([Promise.resolve(window.abReconcileFromNative?.()), new Promise(r => setTimeout(r, 400))]); } catch (_) {}
+        if (!current()) return null;
+      }
       // Suppress History/bookmark capture while a switch is in flight: mid-switch
       // the outgoing book is still loaded (its location) but _activeTitleId is
       // already the incoming title, so a background/mode-switch capture would mint
@@ -4214,10 +4214,11 @@ body.dimmed .card-image {
       // shell:title-change (fired once the new title's cues finish loading)
       // re-arms it for the incoming one.
       try { window.watchLive?.clear(); } catch (_) {}
-      try { return await _loadTitleFromLibraryInner(title); }
-      finally { window._titleSwitchInFlight = false; hideTitleOpenOverlay(); }
+      try { return await _loadTitleFromLibraryInner(title, current, auto); }
+      finally { if (current()) { window._titleSwitchInFlight = false; hideTitleOpenOverlay(); } }
     }
-    async function _loadTitleFromLibraryInner(title) {
+    async function _loadTitleFromLibraryInner(title, current, auto) {
+      const _startedAt = Date.now();
       debugLog('📚 Loading title: ' + title.name);
       // Deliberate open → clear any safe-boot suppression and lift this
       // title's crash quarantine so auto-restore resumes next launch.
@@ -4241,9 +4242,14 @@ body.dimmed .card-image {
         }
         throw e;
       }
+      if (!current()) return null;
+      // A series advance that took this long must not start a book by itself.
+      if (auto && Date.now() - _startedAt > 60000) return null;
       setTitleOpenStatus('Loading…');
       const a = title.attachments || {};
       if (window.titleStore) await window.titleStore.touchOpened(title.id);
+      try { await migrateRenamedPlace(title); } catch (_) {}
+      if (!current()) return null;
       window._activeTitleId = title.id;
       // Opening a title must never blast card audio while things initialize —
       // suppress card auto-play until the user navigates a card or taps PLAY.
@@ -4275,6 +4281,7 @@ body.dimmed .card-image {
         // runs (covers the case where attachments were added before this
         // sync step existed, or under a different name).
         try { await syncTitleToLegacyPrefs(title); } catch (e) {}
+        if (!current()) return null;
         // Prefer the LIVE lastCardIndex (updated on every card advance via
         // titleStore.setCardIndex). The attachments.deck.cardIndex field is
         // frozen at title-creation time and never updated, so reading from
@@ -4313,9 +4320,11 @@ body.dimmed .card-image {
       // through to the audiobook-only open below (audio mode, cues stream in).
       const _autoSubsOk = !a.srt && a.audiobook &&
         !!(window.autoTranscribe && await window.autoTranscribe.available());
+      if (!current()) return null;
       if (a.audiobook && (a.srt || _autoSubsOk)) {
         closeLibrary();
         try { await syncTitleToLegacyPrefs(title); } catch (e) {}
+        if (!current()) return null;
         if (typeof window.loadTitleAsSrtCards === 'function') {
           // When opening straight into READ mode (epub titles), build the SRT
           // cards WITHOUT rendering a card — rendering then switching to read
@@ -4323,6 +4332,7 @@ body.dimmed .card-image {
           // when the user taps the Card tab.
           const skipCardDisplay = !!a.epub && targetMode === 'read';
           const ok = await window.loadTitleAsSrtCards(title, skipCardDisplay);
+          if (!current()) return null;
           if (ok) {
             // Pre-warm the EPUB too if this title has one, so switching to
             // read mode shows the book immediately (mirrors auto-restore).
@@ -4342,6 +4352,7 @@ body.dimmed .card-image {
       if (a.epub) {
         closeLibrary();
         try { await syncTitleToLegacyPrefs(title); } catch (e) {}
+        if (!current()) return null;
         if (typeof window.clearLoadedCardsAndAudio === 'function') window.clearLoadedCardsAndAudio();
         const deckEl = document.getElementById('deckName');
         if (deckEl) deckEl.textContent = title.name;
@@ -4355,6 +4366,7 @@ body.dimmed .card-image {
       if (a.audiobook) {
         closeLibrary();
         try { await syncTitleToLegacyPrefs(title); } catch (e) {}
+        if (!current()) return null;
         if (typeof window.clearLoadedCardsAndAudio === 'function') window.clearLoadedCardsAndAudio();
         const deckEl = document.getElementById('deckName');
         if (deckEl) deckEl.textContent = title.name;

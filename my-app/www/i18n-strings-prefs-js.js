@@ -63,6 +63,7 @@ window.I18N_STRINGS = Object.assign(window.I18N_STRINGS || {}, {
   'pj.follow_engine_classic':{ en: 'Classic', ja: 'クラシック' },
   'pj.invert_line_art': { en: 'Invert line art (dark mode)', ja: '線画を反転（ダークモード）' },
   'pj.lockscreen_subtitle_art': { en: 'Lock screen: subtitle as cover art', ja: 'ロック画面: 字幕をカバーアートに' },
+  'pj.series_autonext': { en: 'Continue to next book in series', ja: 'シリーズの次の巻へ自動で進む' },
   'pj.at_phrase': { en: 'Generated subtitles: split at commas', ja: '生成字幕: 読点で分割' },
   'pj.subtitle_vertical_offset': { en: 'Subtitle vertical offset', ja: '字幕の垂直オフセット' },
   'pj.stopwatch_timeout': { en: 'Stopwatch inactivity timeout (s)', ja: 'ストップウォッチの無操作タイムアウト（秒）' },

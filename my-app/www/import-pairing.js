@@ -194,7 +194,22 @@
       if (!opfPath || !zip.file(opfPath)) return null;
       const opfDoc = new DOMParser().parseFromString(deBom(await zip.file(opfPath).async('string')), 'application/xml');
       const text = (sel) => { const el = opfDoc.getElementsByTagNameNS('http://purl.org/dc/elements/1.1/', sel)[0]; return el ? String(el.textContent || '').trim() : ''; };
-      return { title: text('title'), author: text('creator'), language: text('language') };
+      // Series: calibre:series(+_index) or EPUB3 belongs-to-collection(+group-position).
+      let series = '', seriesIndex = NaN;
+      const metas = Array.from(opfDoc.getElementsByTagName('meta'));
+      const named = (n) => { const el = metas.find((x) => x.getAttribute('name') === n); return el ? String(el.getAttribute('content') || '').trim() : ''; };
+      if (named('calibre:series')) { series = named('calibre:series'); seriesIndex = parseFloat(named('calibre:series_index')); }
+      if (!series) {
+        const coll = metas.find((x) => x.getAttribute('property') === 'belongs-to-collection');
+        if (coll) {
+          series = String(coll.textContent || '').trim();
+          const id = coll.getAttribute('id');
+          const pos = id && metas.find((x) => x.getAttribute('refines') === '#' + id && x.getAttribute('property') === 'group-position');
+          if (pos) seriesIndex = parseFloat(pos.textContent);
+        }
+      }
+      return { title: text('title'), author: text('creator'), language: text('language'),
+               series: series || '', seriesIndex: Number.isFinite(seriesIndex) ? seriesIndex : null };
     } catch (_) { return null; }
   }
 

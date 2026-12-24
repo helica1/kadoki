@@ -38,6 +38,7 @@
   const SKIP_AHEAD_MIN_MS = 60 * 1000;   // re-entering covered audio ≥ this long → jump the job past it
   const MAX_JOB_RETRIES = 4;
   const RETRY_DELAYS_MS = [3000, 10000, 30000, 60000];
+  const RETRY_SLOW_MS = 120000;          // …and from then on, for as long as the title is open
   // ---- power policy (2026-09-12) ----
   //
   // On-device speech recognition is by far the heaviest thing the app runs.
@@ -120,7 +121,7 @@
       if (!a || a.done) return;
       refreshPower();
       const pos = powerPosition();
-      if (job) { maybeParkForPower(pos); return; }
+      if (job) { if (!stallCheck(pos)) maybeParkForPower(pos); return; }
       if (document.hidden && !window._bgPlaying) return;
       if (!_parked) return;
       if (!powerAllows('backfill') && !(aheadCoveredMs(pos) < AHEAD_LOW_MS && powerAllows('ahead'))) return;
@@ -297,14 +298,18 @@
 
   function schedulePersist(immediate) {
     if (!active) return;
-    if (persistTimer) { clearTimeout(persistTimer); persistTimer = null; }
-    if (immediate) { persistNow(); return; }
-    persistTimer = setTimeout(persistNow, 5000);
+    if (immediate) { if (persistTimer) { clearTimeout(persistTimer); persistTimer = null; } persistNow(); return; }
+    // A running timer is kept, not pushed back: cues land every second or two
+    // while the job runs, so a re-armed timer never fired and a kill lost the
+    // whole stretch.
+    if (!persistTimer) persistTimer = setTimeout(persistNow, 15000);
   }
   function persistNow() {
     persistTimer = null;
     const a = active;
-    if (!a || !a.titleId || !window.blobStore?.set) return;
+    // Until the saved list has been read back, ours is empty: writing it would
+    // erase hours of transcription.
+    if (!a || !a.titleId || !a.loaded || !window.blobStore?.set) return;
     // Card-position TIME anchor: cue indices shift when backfill inserts
     // earlier cues, so the restore path re-anchors by audiobookStartMs.
     if (window._srtAutoLive === a.titleId) {
@@ -799,15 +804,52 @@
       diag('job start FAILED: ' + (e?.message || e) + ' retries=' + ((a.retries || 0) + 1));
       if (isModelError(e?.message || e)) setStatus(unavailText());
       job = null;
-      a.retries = (a.retries || 0) + 1;
-      if (a.retries > MAX_JOB_RETRIES) {
-        setStatus(failedText(e?.message || e));
-        a.done = true;   // stop trying this session; cache keeps partial progress
-      } else {
-        const wait = RETRY_DELAYS_MS[Math.min(a.retries, RETRY_DELAYS_MS.length) - 1];
-        setTimeout(() => { if (active === a && !job && !a.done) ensureJob(lastPosMs >= 0 ? lastPosMs : startMs); }, wait);
-      }
+      retryAfterError(a, e?.message || e, startMs);
     }
+  }
+
+  // A failed job is retried for as long as the title is open. It used to give
+  // up for the session after five failures — counted across hours, never reset
+  // by success — which left the last line frozen on screen until a relaunch.
+  function retryAfterError(a, why, fallbackMs) {
+    a.retries = (a.retries || 0) + 1;
+    const wait = a.retries > MAX_JOB_RETRIES ? RETRY_SLOW_MS : RETRY_DELAYS_MS[Math.min(a.retries, RETRY_DELAYS_MS.length) - 1];
+    diag('job error: ' + (why || '?') + ' — retry ' + a.retries + ' in ' + wait / 1000 + 's');
+    try { window.placeDiag?.note?.('at-error', { why: String(why || '?').slice(0, 140), n: a.retries, hid: !!document.hidden }); } catch (_) {}
+    if (a.retries > MAX_JOB_RETRIES) { setStatus(failedText(why)); schedulePersist(true); }
+    clearTimeout(a.retryTimer);
+    a.retryTimer = setTimeout(() => {
+      if (active !== a || job || a.done) return;
+      lastEnsureAt = 0;
+      ensureJob(lastPosMs >= 0 ? lastPosMs : fallbackMs);
+    }, wait);
+  }
+  // Back on screen: whatever failed or stalled in the background gets a fresh
+  // start now instead of waiting out the retry delay.
+  function kickOnReturn() {
+    const a = active;
+    if (!a || !a.loaded || a.done || _sync) return;   // loaded: cached coverage adopted
+    a.retries = 0;
+    if (job) return;   // stallCheck covers a job that never reports
+    const pos = powerPosition();
+    if (_parked && aheadCoveredMs(pos) >= AHEAD_LOW_MS) return;
+    clearTimeout(a.retryTimer);
+    lastEnsureAt = 0;
+    ensureJob(pos);
+  }
+  // A native job that neither delivers nor fails holds the only job slot.
+  // Counted in ticks, not wall time, so a suspended app doesn't trip it.
+  const STALL_TICKS = 30;   // × 5 s
+  function stallCheck(pos) {
+    const j = job;
+    if (!j || j.stopping || _sync) return false;
+    if (aheadCoveredMs(pos) >= 30000) { j.idleTicks = 0; return false; }
+    j.idleTicks = (j.idleTicks || 0) + 1;
+    if (j.idleTicks < STALL_TICKS) return false;
+    diag('job ' + j.id + ' delivered nothing for ' + STALL_TICKS * 5 + 's — restarting');
+    try { window.placeDiag?.note?.('at-stall', { hid: !!document.hidden }); } catch (_) {}
+    restartAt(Math.max(0, pos));
+    return true;
   }
 
   function ensureJob(posMs) {
@@ -1092,6 +1134,8 @@
         if (r > 0.1 && r < 50) xcribeRate = xcribeRate > 0 ? 0.6 * xcribeRate + 0.4 * r : r;
       }
       job.lastCuesAt = nowW;
+      job.idleTicks = 0;
+      if ((ev.cues || []).length) a.retries = 0;   // it works again: earlier failures don't count
       job.fedThroughMs = ev.fedThroughMs;
     }
     if (_sync) syncObserve(ev.cues || []);
@@ -1149,17 +1193,8 @@
         startJob(target);
       }
     } else { // error
-      a.retries = (a.retries || 0) + 1;
-      if (a.retries <= MAX_JOB_RETRIES) {
-        const wait = RETRY_DELAYS_MS[Math.min(a.retries, RETRY_DELAYS_MS.length) - 1];
-        diag('job error: ' + (ev.error || '?') + ' — retry ' + a.retries + ' in ' + wait / 1000 + 's');
-        if (isModelError(ev.error)) setStatus(unavailText());   // keep retrying quietly; the model may finish installing
-        setTimeout(() => { if (active === a && !job && !a.done) ensureJob(lastPosMs >= 0 ? lastPosMs : j.startMs); }, wait);
-      } else {
-        setStatus(failedText(ev.error));
-        a.done = true;
-        schedulePersist(true);
-      }
+      if (isModelError(ev.error)) setStatus(unavailText());   // keep retrying quietly; the model may finish installing
+      retryAfterError(a, ev.error, j.startMs);
     }
   }
 
@@ -1180,7 +1215,7 @@
     if (!Number.isFinite(pos)) return;
     if (_sync) return;   // the seek sync steers the job until it locks
     lastPosMs = pos;
-    if (a.done) return;
+    if (a.done || !a.loaded) return;
     refreshPower();
     if (job?.stopping) {
       // A seek while the old job winds down retargets the restart — but only
@@ -1225,6 +1260,7 @@
     // Durability: flush pending cue writes when the app backgrounds.
     document.addEventListener('visibilitychange', () => {
       if (document.hidden) schedulePersist(true);
+      else kickOnReturn();
     });
   }
 
@@ -2132,6 +2168,7 @@
     }
     if (active !== me) { diag('activate: superseded before ensureJob'); return false; }
     diag('activate: ' + me.cues.length + ' cues, cov=' + JSON.stringify(me.cov.map(r => r.map(x => Math.round(x / 1000)))) + ' dur=' + me.durationMs + ' pos=' + pos + ' sig=' + me.sig);
+    me.loaded = true;
     ensureJob(pos >= 0 ? pos : 0);
     return true;
   }
@@ -2140,6 +2177,7 @@
     const p = plugin();
     if (job && p) { try { p.stop({ jobId: job.id }); } catch (_) {} }
     if (active) schedulePersist(true);
+    if (active) clearTimeout(active.retryTimer);
     if (sweepTimer) { clearTimeout(sweepTimer); sweepTimer = null; }
     try { window.autoAlign?.release?.(); } catch (_) {}
     job = null;
