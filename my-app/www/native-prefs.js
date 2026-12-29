@@ -127,7 +127,9 @@
           items.push(Object.assign(base, { t: 'button', label: text(c) || lf.label,
             destructive: /reset|delete|remove|unlink|削除|リセット/i.test(text(c)) }));
         } else if (c.type === 'checkbox') {
-          items.push(Object.assign(base, { t: 'toggle', on: !!c.checked, label: lf.label || text(c.parentElement) }));
+          const dict = c.closest('[data-dict]');                 // draggable dictionary row
+          items.push(Object.assign(base, { t: 'toggle', on: !!c.checked, label: lf.label || text(c.parentElement) },
+            dict ? { dict: decodeURIComponent(dict.dataset.dict) } : null));
         } else if (c.type === 'range') {
           const out = c.parentElement && [...c.parentElement.querySelectorAll('span,output')].find(s => /\d/.test(text(s)) && s !== c);
           items.push(Object.assign(base, { t: 'slider', value: +c.value, min: +c.min || 0, max: +c.max || 100,
@@ -193,6 +195,11 @@
     if (el) el.click();
     await new Promise(r => setTimeout(r, 350));
     checkCover();
+    return JSON.stringify(describe());
+  };
+
+  window.__kadokiPrefsReorder = function (names) {
+    try { window.kadokiDictReorder(names); } catch (e) { console.warn('[native-prefs] reorder failed:', e && e.message); }
     return JSON.stringify(describe());
   };
 

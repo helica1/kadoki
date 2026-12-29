@@ -1658,9 +1658,15 @@
   };
 
   // ---- Dictionary manager (enable + reorder + import) ----
-  async function buildDictionarySection() {
+  // Draws at once from the dictionaries' own records; leftovers of an
+  // interrupted delete or import are looked up afterwards and the list is
+  // redrawn only if there are any.
+  let _dictBuild = 0;
+  async function buildDictionarySection(orphans) {
     const host = document.getElementById('prefsDictList');
     if (!host) return;
+    const build = ++_dictBuild;
+    const known = Array.isArray(orphans);
     // After dict-store migration, the in-memory `dictionaries` Map can be
     // empty (lookups go straight to IDB). Merge both sources so dicts
     // imported into the store show up in the manager.
@@ -1678,8 +1684,8 @@
     // Names that actually have ENTRIES records. Anything here WITHOUT a meta row
     // is an orphaned relic (e.g. an interrupted delete, or an old build's leftover)
     // that lookups still serve — surface it so it's visible AND deletable.
-    let entryDicts = [];
-    try { if (window.dictStore?.listEntryDicts) entryDicts = await window.dictStore.listEntryDicts(); } catch (e) {}
+    const entryDicts = known ? orphans : [];
+    if (build !== _dictBuild) return;   // a newer redraw took over
     const entryNameSet = new Set(entryDicts.map(d => d.dictName));
     for (const d of entryDicts) if (!countByName.has(d.dictName)) countByName.set(d.dictName, d.entryCount);
     const storeNameSet = new Set(storeNames);
@@ -1723,6 +1729,10 @@
     if (!ordered.length) {
       html += '<div style="color:#666;font-size:.8rem;padding:8px 0;">' + window.i18n.t('pj.no_dicts_loaded', 'No dictionaries loaded yet. Open Preferences again once startup loading completes.') + '</div>';
     } else {
+      if (storeNames.length && window.openDictPreview) {
+        html += '<div style="margin:0 0 8px;"><button id="dictPreviewBtn" class="btn" style="font-size:.78rem;">' +
+          window.i18n.t('pj.dict_preview_btn', 'Preview and text size…') + '</button></div>';
+      }
       html += ordered.map(name => {
         const cnt = countByName.get(name);
         const isOrphan = !storeNameSet.has(name) && entryNameSet.has(name);
@@ -1747,12 +1757,19 @@
       }).join('');
     }
     host.innerHTML = html;
+    paintDictProgress();
+    if (!known && window.dictStore?.listOrphanDicts) {
+      window.dictStore.listOrphanDicts()
+        .then((o) => { if (o.length && build === _dictBuild) buildDictionarySection(o); })
+        .catch(() => {});
+    }
     try {
       const rm = host.querySelector('#dictFreqRemove');
       if (rm) rm.addEventListener('click', async () => { if (!confirm(window.i18n.t('pj.freq_remove_confirm', 'Remove the frequency list?'))) return; try { await window.wordFreq.remove(); } catch (_) {} buildDictionarySection(); });
     } catch (_) {}
 
     document.getElementById('dictImportBtn')?.addEventListener('click', () => triggerDictImport());
+    document.getElementById('dictPreviewBtn')?.addEventListener('click', () => window.openDictPreview());
 
     host.querySelectorAll('[data-dict]').forEach(row => {
       const name = decodeURIComponent(row.dataset.dict);
@@ -1796,6 +1813,35 @@
     });
   }
 
+  // New order from a drag in the native Preferences. The rows are moved in
+  // place (no redraw), so the panel reads back in the new order at once.
+  window.kadokiDictReorder = function (order) {
+    const host = document.getElementById('prefsDictList');
+    if (!host || !window.dictPrefs) return;
+    const rows = [...host.querySelectorAll('[data-dict]')];
+    const byName = new Map(rows.map(r => [decodeURIComponent(r.dataset.dict), r]));
+    const ordered = [...new Set([...order.filter(n => byName.has(n)), ...byName.keys()])];
+    window.dictPrefs.setOrder(ordered);
+    ordered.forEach(n => host.appendChild(byName.get(n)));   // the rows are the section's last children
+  };
+
+  // Progress of a running import. Kept outside the section, which is redrawn
+  // while the import runs (after each file, on reorder, on reopening
+  // Preferences) — writing to the elements of the first draw lost it.
+  let _dictProgress = null;   // { text, pct } — pct null hides the bar
+  function paintDictProgress() {
+    const p = _dictProgress;
+    if (!p) return;
+    const status = document.getElementById('dictImportStatus');
+    const wrap = document.getElementById('dictImportBarWrap');
+    const bar = document.getElementById('dictImportBar');
+    const btn = document.getElementById('dictImportBtn');
+    if (status) status.textContent = p.text;
+    if (wrap) wrap.style.display = p.pct == null ? 'none' : 'block';
+    if (bar) bar.style.width = Math.max(0, Math.min(100, p.pct || 0)) + '%';
+    if (btn) btn.disabled = !!p.busy;   // a second import at once would run out of memory
+  }
+
   // Hidden file input for picking a Yomitan dictionary zip from device.
   function triggerDictImport() {
     let input = document.getElementById('dictImportInput');
@@ -1812,15 +1858,11 @@
     input.onchange = async () => {
       const files = Array.from(input.files || []);
       if (!files.length) return;
-      const status  = document.getElementById('dictImportStatus');
-      const barWrap = document.getElementById('dictImportBarWrap');
-      const bar     = document.getElementById('dictImportBar');
-      const setStatus = (msg) => { if (status) status.textContent = msg; };
-      const setBar = (pct) => {
-        if (barWrap) barWrap.style.display = 'block';
-        if (bar) bar.style.width = Math.max(0, Math.min(100, pct)) + '%';
-      };
-      const hideBar = () => { if (barWrap) barWrap.style.display = 'none'; if (bar) bar.style.width = '0%'; };
+      if (_dictProgress?.busy) return;
+      const prog = _dictProgress = { text: '', pct: null, busy: true };
+      const setStatus = (msg) => { prog.text = msg; paintDictProgress(); };
+      const setBar = (pct) => { prog.pct = pct; paintDictProgress(); };
+      const hideBar = () => { prog.pct = null; paintDictProgress(); };
       const phaseLabel = {
         unzip: window.i18n.t('pj.phase_unzip', 'Unzipping…'),
         parse: window.i18n.t('pj.phase_parse', 'Parsing entries…'),
@@ -1863,12 +1905,13 @@
             }
           });
           done.push(name);
-          buildDictionarySection();
+          await buildDictionarySection();
         } catch (e) {
           console.error('Dict import failed:', f.name, e);
           failed.push(f.name + ': ' + (e?.message || e));
         }
       }
+      prog.busy = false;
       if (failed.length) {
         setStatus((done.length ? window.i18n.fmt('pj.import_done', { name: done.join(', ') }) + ' · ' : '') +
                   window.i18n.fmt('pj.import_failed', { err: failed.join('; ') }));
@@ -1876,7 +1919,7 @@
       } else {
         setStatus(window.i18n.fmt('pj.import_done', { name: done.join(', ') }));
         setBar(100);
-        setTimeout(hideBar, 1500);
+        setTimeout(() => { hideBar(); if (_dictProgress === prog) _dictProgress = null; }, 1500);
       }
     };
     input.click();

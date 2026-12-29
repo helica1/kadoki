@@ -419,6 +419,8 @@
         const indexData = JSON.parse(await indexFile.async('text'));
         const dictName = (indexData.title || opts.fallbackName || 'Imported').trim();
         if (!dictName) throw new Error('Dictionary has no title');
+        opts.dictName = dictName;
+        window.dictStore?.importing?.add(dictName);
 
         // Count banks first so we can drive a real progress bar.
         let bankCount = 0;
@@ -643,7 +645,9 @@
     }
 
     window.importYomitanDictionaryFromBuffer = async function (arrayBuffer, opts) {
-        return await ingestZipBuffer(arrayBuffer, opts);
+        const mine = {};
+        try { return await ingestZipBuffer(arrayBuffer, Object.assign(mine, opts)); }
+        finally { if (mine.dictName) window.dictStore?.importing?.delete(mine.dictName); }
     };
     window.listImportedDictionaries = listImportedDicts;
     window.removeImportedDictionary = removeImportedDictionary;
@@ -1448,7 +1452,7 @@
             st.media = 'not all';   // inert while we rewrite the selectors
             st.textContent = css;
             document.head.appendChild(st);
-            const scope = '#dictPopup .dict-sc[data-dict-name="' +
+            const scope = ':is(#dictPopup, .dict-preview-card) .dict-sc[data-dict-name="' +
                 String(dictName).replace(/\\/g, '\\\\').replace(/"/g, '\\"') + '"]';
             const sheet = st.sheet;
             if (!sheet) { st.remove(); return; }
@@ -1613,6 +1617,30 @@
         content += `<div class="dict-popup-hint">${dT('dc.tap_to_close', 'Tap anywhere to close')}</div>`;
         return content;
     }
+
+    // Entries of ONE dictionary for a term, in popup order (enabled or not) —
+    // for the preview in Preferences.
+    window.dictPreviewLookup = async function (dictName, term) {
+        const recs = await window.dictStore.lookup(term, { enabledDicts: new Set([dictName]) });
+        const score = (r) => (Array.isArray(r.entry) ? Number(r.entry[4]) || 0 : 0);
+        return recs.sort((a, b) => score(b) - score(a)).map((r) => ({
+            dictionary: r.dictName, term: r.term, entry: r.entry,
+            type: r.dictName === 'JMDict' ? 'jmdict' : 'yomitan'
+        }));
+    };
+    // The popup's own markup, minus what only works in a real lookup.
+    window.dictPreviewRender = function (host, results, index) {
+        host.innerHTML = renderPopupContent(results, index);
+        host.querySelectorAll('.dict-popup-playhead-section, .dict-popup-header-icons, .dict-popup-hint').forEach((n) => n.remove());
+        const go = (id, d) => {
+            const b = host.querySelector('#' + id);
+            if (b) b.addEventListener('click', () => window.dictPreviewRender(host, results, index + d));
+        };
+        go('prevResult', -1); go('nextResult', 1);
+        host.querySelectorAll('[id]').forEach((n) => n.removeAttribute('id'));   // never shadow the real popup's ids
+        host.scrollTop = 0;
+        hydrateDictImages(host);
+    };
 
     // ==================== POPUP FUNCTIONS (FROM EXISTING CODE) ====================
     
@@ -2087,7 +2115,7 @@
                 color: '#fff',
                 borderRadius: '14px',
                 padding: '18px 20px',
-                fontSize: '16px',
+                fontSize: 'var(--dict-font-size, 16px)',   // Preferences → Dictionaries (dict-prefs.js)
                 zIndex: 9999,
                 display: 'none',
                 // Single mid-size shadow: the old second 60px-blur ambient
@@ -4952,7 +4980,7 @@
         /* In-app dictionary popup card. Compact, dark, type-forward.
            Reading sits above the term, source pill in mode color, sense
            cards with a numbered head row. */
-        #dictPopup {
+        #dictPopup, .dict-preview-card {
             /* Dictionary popup font — user-selectable in Preferences → Appearance
                (incl. imported TTF/OTF). Falls back to the system stack. Applies to
                the word/readings/definitions (the chrome buttons set their own font). */

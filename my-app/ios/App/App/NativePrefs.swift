@@ -78,6 +78,10 @@ struct PrefItem: Identifiable {
     let url: String
     let options: [PrefOption]
     let acc: [PrefAccessory]
+    /// Dictionary name of a dictionary row (these can be dragged), else "".
+    let dict: String
+    /// Control ids are positional; a dictionary row keeps its identity when moved.
+    var rowId: String { dict.isEmpty ? id : "dict:" + dict }
 
     init(_ d: [String: Any], index: Int) {
         t = d["t"] as? String ?? "note"
@@ -101,6 +105,7 @@ struct PrefItem: Identifiable {
         url = d["url"] as? String ?? ""
         options = ((d["options"] as? [[String: Any]]) ?? []).map { PrefOption(v: $0["v"] as? String ?? "", l: $0["l"] as? String ?? "") }
         acc = ((d["acc"] as? [[String: Any]]) ?? []).map { PrefAccessory(id: $0["id"] as? String ?? "", kind: $0["kind"] as? String ?? "") }
+        dict = d["dict"] as? String ?? ""
     }
 }
 
@@ -109,13 +114,20 @@ struct PrefGroup: Identifiable {
     let id: Int
     let header: String
     var items: [PrefItem]
+
+    /// Items before, in and after the run of dictionary rows.
+    var split: (before: [PrefItem], dicts: [PrefItem], after: [PrefItem]) {
+        guard let a = items.firstIndex(where: { !$0.dict.isEmpty }) else { return (items, [], []) }
+        let b = items[a...].firstIndex(where: { $0.dict.isEmpty }) ?? items.count
+        return (Array(items[..<a]), Array(items[a..<b]), Array(items[b...]))
+    }
 }
 
 struct PrefSection: Identifiable {
     let id: Int
     let title: String
     let key: String
-    let groups: [PrefGroup]
+    var groups: [PrefGroup]
 }
 
 @available(iOS 16.0, *)
@@ -154,6 +166,16 @@ final class PrefsStore: ObservableObject {
     func set(_ id: String, _ value: Any) { run("return await window.__kadokiPrefsSet(id, v)", ["id": id, "v": value]) }
     func step(_ id: String, _ dir: Int) { run("return await window.__kadokiPrefsStep(id, d)", ["id": id, "d": dir]) }
     func click(_ id: String) { run("return await window.__kadokiPrefsClick(id)", ["id": id]) }
+    /// Drag of dictionary rows: shown at once, then stored by the web side.
+    func moveDicts(section: Int, group: Int, from: IndexSet, to: Int) {
+        guard let si = sections.firstIndex(where: { $0.id == section }),
+              let gi = sections[si].groups.firstIndex(where: { $0.id == group }) else { return }
+        let parts = sections[si].groups[gi].split
+        var dicts = parts.dicts
+        dicts.move(fromOffsets: from, toOffset: to)
+        sections[si].groups[gi].items = parts.before + dicts + parts.after
+        run("return window.__kadokiPrefsReorder(names)", ["names": dicts.map(\.dict)])
+    }
     func save() { webView?.evaluateJavaScript("window.__kadokiPrefsSave()", completionHandler: nil) }
     func cancel() { webView?.evaluateJavaScript("window.__kadokiPrefsCancel()", completionHandler: nil) }
 }
@@ -217,7 +239,11 @@ struct PrefsSectionPage: View {
         Form {
             ForEach(s?.groups ?? []) { g in
                 Section {
-                    ForEach(g.items) { it in PrefRow(store: store, item: it) }
+                    let p = g.split
+                    ForEach(p.before) { it in PrefRow(store: store, item: it) }
+                    ForEach(p.dicts, id: \.rowId) { it in PrefRow(store: store, item: it) }
+                        .onMove { from, to in store.moveDicts(section: sectionId, group: g.id, from: from, to: to) }
+                    ForEach(p.after) { it in PrefRow(store: store, item: it) }
                 } header: {
                     if !g.header.isEmpty { Text(g.header.prefix(1).uppercased() + g.header.dropFirst()) }
                 }
@@ -225,6 +251,10 @@ struct PrefsSectionPage: View {
         }
         .navigationTitle(s?.title ?? "")
         .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            // Edit shows the drag handles; touch and hold drags without it.
+            if (s?.groups ?? []).contains(where: { $0.split.dicts.count > 1 }) { EditButton() }
+        }
     }
 }
 
@@ -282,11 +312,16 @@ struct PrefRow: View {
     }
 }
 
-/// Dictionary rows: move up / down and delete, as iOS row actions.
+/// Dictionary rows: swipe to delete. Order is changed by dragging; move up /
+/// down stay as VoiceOver actions (a long-press menu would block the drag).
 @available(iOS 16.0, *)
 struct AccessoryActions: ViewModifier {
     @ObservedObject var store: PrefsStore
     let acc: [PrefAccessory]
+
+    private func act(_ kind: String) {
+        if let a = acc.first(where: { $0.kind == kind }) { store.click(a.id) }
+    }
 
     func body(content: Content) -> some View {
         if acc.isEmpty {
@@ -298,14 +333,8 @@ struct AccessoryActions: ViewModifier {
                         Button(role: .destructive) { store.click(a.id) } label: { Label("Delete", systemImage: "trash") }
                     }
                 }
-                .contextMenu {
-                    ForEach(acc.filter { $0.kind != "delete" }, id: \.self) { a in
-                        Button { store.click(a.id) } label: {
-                            Label(a.kind == "up" ? "Move Up" : "Move Down",
-                                  systemImage: a.kind == "up" ? "arrow.up" : "arrow.down")
-                        }
-                    }
-                }
+                .accessibilityAction(named: Text("Move Up")) { act("up") }
+                .accessibilityAction(named: Text("Move Down")) { act("down") }
         }
     }
 }

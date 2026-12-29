@@ -122,6 +122,13 @@ window.I18N_STRINGS = Object.assign(window.I18N_STRINGS || {}, {
 
   // ---- dictionary manager ----
   'pj.import_yomitan_zip': { en: '＋ Import Yomitan zips…', ja: '＋ Yomitan辞書(zip)をインポート（複数可）…' },
+  'pj.dict_preview_btn': { en: 'Preview and text size…', ja: 'プレビューと文字サイズ…' },
+  'pj.dict_preview_title': { en: 'Dictionary preview', ja: '辞書プレビュー' },
+  'pj.dict_preview_word': { en: 'Word to preview', ja: 'プレビューする単語' },
+  'pj.dict_preview_random': { en: 'Random word', ja: 'ランダム' },
+  'pj.dict_preview_size': { en: 'Text size', ja: '文字サイズ' },
+  'pj.dict_preview_none': { en: 'Not in this dictionary.', ja: 'この辞書にはありません。' },
+  'pj.dict_preview_done': { en: 'Done', ja: '完了' },
   'pj.no_dicts_loaded': { en: 'No dictionaries loaded yet. Open Preferences again once startup loading completes.', ja: 'まだ辞書が読み込まれていません。起動時の読み込みが完了したら、設定を再度開いてください。' },
   'pj.orphaned_relic': { en: '(orphaned relic)', ja: '（孤立した残存データ）' },
   'pj.imported_tag': { en: '(imported)', ja: '（インポート済み）' },
