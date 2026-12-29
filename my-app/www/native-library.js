@@ -33,7 +33,20 @@
     if (!src) return Promise.resolve('');
     const key = t.id + ':' + src.length;
     if (thumbs.has(key)) return thumbs.get(key);
-    const p = new Promise((resolve) => {
+    const store = window.blobStore, sk = 'LIB_THUMB_V1_' + t.id;
+    const p = (async () => {
+      // Kept on disk: decoding every full-size cover on every launch cost time
+      // and memory.
+      try { const c = JSON.parse(await store.get(sk)); if (c && c.key === key && c.url) return c.url; } catch (_) {}
+      const url = await makeThumb(src);
+      if (url) { try { await store.set(sk, JSON.stringify({ key, url })); } catch (_) {} }
+      return url;
+    })();
+    thumbs.set(key, p);
+    return p;
+  }
+  function makeThumb(src) {
+    return new Promise((resolve) => {
       const img = new Image();
       img.onload = () => {
         try {
@@ -46,8 +59,6 @@
       img.onerror = () => resolve('');
       img.src = src;
     });
-    thumbs.set(key, p);
-    return p;
   }
 
   // Length · characters · difficulty (the web libMetaLineHtml, as text).

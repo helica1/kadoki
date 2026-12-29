@@ -163,6 +163,9 @@
   let active = null;   // { titleId, audioPath, audioName, sig, durationMs, cues, cov, done, retries }
   let job = null;      // { id, startMs, fedThroughMs }
   let jobSeq = 0;
+  // Unique per page load: iOS can reload the page while a native job from the
+  // old page is still winding down, and its events must not match a new job.
+  const JOB_PAGE = Date.now().toString(36) + '_';
   let lastPosMs = -1;
   let xcribeRate = 0;   // measured audio-ms per wall-ms of the native transcriber (0 = unknown)
   let lastTargetSentAt = 0;
@@ -784,7 +787,7 @@
     const kind = startMs < pos - 10000 || startMs > pos + AHEAD_HIGH_MS || aheadCoveredMs(pos) >= AHEAD_HIGH_MS ? 'backfill' : 'ahead';
     if (!powerAllows(kind)) { _parked = true; return; }
     _parked = false;
-    const id = 'j' + (++jobSeq);
+    const id = 'j' + JOB_PAGE + (++jobSeq);
     job = { id, startMs, fedThroughMs: startMs, startedAt: Date.now(), lastCuesAt: 0 };
     log('start job ' + id + ' at ' + Math.round(startMs / 1000) + 's');
     diag('start job ' + id + ' at ' + Math.round(startMs / 1000) + 's (target ' + Math.round((lastPosMs >= 0 ? lastPosMs : startMs) / 1000) + 's)');
@@ -815,11 +818,15 @@
     a.retries = (a.retries || 0) + 1;
     const wait = a.retries > MAX_JOB_RETRIES ? RETRY_SLOW_MS : RETRY_DELAYS_MS[Math.min(a.retries, RETRY_DELAYS_MS.length) - 1];
     diag('job error: ' + (why || '?') + ' — retry ' + a.retries + ' in ' + wait / 1000 + 's');
-    try { window.placeDiag?.note?.('at-error', { why: String(why || '?').slice(0, 140), n: a.retries, hid: !!document.hidden }); } catch (_) {}
+    // Position events call ensureJob constantly; without this they retried every
+    // 2 s regardless of the delay (and flooded the place log).
+    a.retryAt = Date.now() + wait;
+    if (a.retries <= 5 || a.retries % 20 === 0) try { window.placeDiag?.note?.('at-error', { why: String(why || '?').slice(0, 140), n: a.retries, hid: !!document.hidden }); } catch (_) {}
     if (a.retries > MAX_JOB_RETRIES) { setStatus(failedText(why)); schedulePersist(true); }
     clearTimeout(a.retryTimer);
     a.retryTimer = setTimeout(() => {
       if (active !== a || job || a.done) return;
+      a.retryAt = 0;
       lastEnsureAt = 0;
       ensureJob(lastPosMs >= 0 ? lastPosMs : fallbackMs);
     }, wait);
@@ -829,7 +836,7 @@
   function kickOnReturn() {
     const a = active;
     if (!a || !a.loaded || a.done || _sync) return;   // loaded: cached coverage adopted
-    a.retries = 0;
+    a.retries = 0; a.retryAt = 0;
     if (job) return;   // stallCheck covers a job that never reports
     const pos = powerPosition();
     if (_parked && aheadCoveredMs(pos) >= AHEAD_LOW_MS) return;
@@ -857,6 +864,7 @@
     if (!a || a.done || job || a.assetsDownloading) { if (a && a.done) diag('ensureJob: title marked done'); return; }
     const now = Date.now();
     if (now - lastEnsureAt < 2000) return;
+    if (a.retryAt > now) return;
     lastEnsureAt = now;
     refreshPower();   // fire-and-forget; the snapshot below is at most POWER_TTL_MS old
     const at = Math.max(0, posMs);
@@ -1672,7 +1680,7 @@
         if (opts?.shouldStop?.()) { headlessPersist(titleId, st); return { ok: false, cancelled: true }; }
         const startMs = st.durMs > 0 ? nextUncovered(st.cov, 0) : 0;
         if (st.durMs > 0 && startMs >= st.durMs - 500) break;
-        const jobId = 'h' + (++jobSeq);
+        const jobId = 'h' + JOB_PAGE + (++jobSeq);
         let lastPersist = Date.now();
         const result = await new Promise((resolve) => {
           const job = { startMs, fed: startMs };

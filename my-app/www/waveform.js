@@ -616,6 +616,46 @@
     }
   }
 
+  // Clip playheads arrive as "clipPosition" on iOS; Android still sends "position".
+  async function _onPos(bg, fn) {
+    const hs = [await bg.addListener('position', fn), await bg.addListener('clipPosition', fn)];
+    return { remove() { for (const h of hs) { try { h.remove(); } catch (_) {} } } };
+  }
+
+  // NEVER-LOSE-PLACE: the preview borrows the book's player. Remember the book's
+  // place before it, block place saves while it runs (_positionSaveBlocked), and
+  // put the player back when it stops. iOS does that last part natively, so it
+  // also holds when the page dies mid-clip.
+  let _clipReturn = null, _clipEndT = 0;
+  async function _clipBegin(bg, url) {
+    clearTimeout(_clipEndT);
+    if (_clipReturn) return;   // replay before the last one landed: same place
+    window._clipPreview = true;
+    const file = (u) => { const t = String(u || '').split('/').pop(); try { return decodeURIComponent(t); } catch (_) { return t; } };
+    let ms = NaN;
+    try {
+      const s = await bg.getState();
+      if (s?.ready && file(s.url) === file(url)) ms = Number(s.positionMs);
+      else if (file(window._pagedAudioPath || window._audiobookSrcPath || url) === file(url)) ms = await window.abBestColdStartMs?.(url, 0);
+    } catch (_) {}
+    if (Number.isFinite(ms) && ms >= 0) _clipReturn = { ms: Math.round(ms) };
+  }
+  function _clipEnd(bg) {
+    if (!window._clipPreview) return;
+    const back = _clipReturn;
+    clearTimeout(_clipEndT);
+    _clipEndT = setTimeout(async () => {
+      try {
+        if (window.Capacitor?.getPlatform?.() !== 'ios' && back) {
+          const s = await bg.getState();
+          if (s?.ready) await bg.seek({ ms: back.ms });
+        }
+      } catch (_) {}
+      _clipReturn = null;
+      window._clipPreview = false;
+    }, 250);   // after the pause fade
+  }
+
   // Editor preview is a play/PAUSE toggle (like scene mode): the ▶/❚❚ button plays
   // the selection and flips to ❚❚; tapping again — or reaching the selection end /
   // the safety timeout — pauses and flips back to ▶.
@@ -626,6 +666,7 @@
       const bg = window.Capacitor?.Plugins?.BackgroundAudio;
       if (bg) {
         bg.pause();
+        _clipEnd(bg);
         // The 1× preview set the plugin's rate; give the book its listening
         // speed back so a later resume doesn't crawl at 1×.
         const r = window.audioPlaybackRate || 1;
@@ -825,7 +866,7 @@
         // forever (battery/CPU). If `state` changed during the await (a newer show()
         // ran), remove the just-attached handle instead of binding it to the new one.
         const _myState = state;
-        const _posH = await bg.addListener('position', (d) => {
+        const _posH = await _onPos(bg, (d) => {
           if (!state) return;
           // Card-mode waveform that's currently OFF-SCREEN (user is in audio or
           // read mode — #cardContainer is never display:none, so without this the
@@ -956,6 +997,7 @@
     },
 
     hide() {
+      if (_previewing) stopPreview();   // closing mid-clip must not leave the clip playing as the book
       cancelPreview();
       stopPlayheadAnim();
       if (state?.playheadHandle) {
@@ -982,9 +1024,15 @@
       try {
         // Always 1× in the Anki editor: the clip is being AUDITIONED for the
         // card, and the listening speed would distort what gets checked.
-        await bg.play({ url, startMs: startMsInt, rate: 1 });
+        // `clip`: native plays it without letting it become the book's place, and
+        // puts the player back there afterwards. returnMs is for a book that isn't
+        // loaded right now.
+        await _clipBegin(bg, url);
+        await bg.play({ url, startMs: startMsInt, rate: 1, clip: true, clipMs: Math.round(targetEnd - startMs),
+                        ...(_clipReturn ? { returnMs: _clipReturn.ms } : {}) });
       } catch (e) {
         console.warn('preview play:', e);
+        _clipEnd(bg);
         return;
       }
       _setPlayIcon(true);   // playing → show ❚❚
@@ -997,7 +1045,7 @@
       // once the playhead has actually been seen inside the clip (seek landed).
       let _armed = false;
       try {
-        previewHandle = await bg.addListener('position', (d) => {
+        previewHandle = await _onPos(bg, (d) => {
           const p = d.positionMs || 0;
           if (p < targetEnd - 100) _armed = true;
           if (_armed && p >= targetEnd - 30) stopPreview();

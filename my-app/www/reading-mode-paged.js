@@ -5528,6 +5528,15 @@
     if (document.body.classList.contains('mode-read')) return;
     window._pagedPrewarmInFlight = true;
     try {
+      // Launch into AUDIO: laying out a whole book blocks the page, so the
+      // audio and its first subtitle go first. Bounded, and skipped if the
+      // user goes to READ meanwhile (openView loads the book itself).
+      if (window._bootAudioFirst) {
+        await Promise.race([window._bootAudioFirst, new Promise(r => setTimeout(r, 5000))]);
+        window._bootAudioFirst = null;
+        if (document.body.classList.contains('mode-read')) return;
+      }
+      window.bootMark?.('prewarm');
       ensureView();
       // Render-but-don't-paint: visibility:hidden so layout computes,
       // pointer-events:none so any touch the user makes goes straight
@@ -5585,6 +5594,7 @@
         }
       }
       window._pagedPrewarmDone = true;
+      window.bootMark?.('warmed');
     } catch (e) {
       log('prewarm error:', e?.message || e);
     } finally {

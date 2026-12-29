@@ -351,6 +351,9 @@ public class FileAccessNativePlugin: CAPPlugin, CAPBridgedPlugin {
         call.resolve(["path": local.path])
     }
 
+    /// Size of each cached copy when it last matched its original.
+    private static let verifiedKey = "kadoki.cacheVerified."
+
     @objc func materializeToCache(_ call: CAPPluginCall) {
         guard let uri = call.getString("uri") else {
             call.reject("uri required")
@@ -375,6 +378,24 @@ public class FileAccessNativePlugin: CAPPlugin, CAPBridgedPlugin {
         if let local = Self.containerLocalSource(uri: uri) {
             resolveInPlace(call, source: local, uri: uri)
             return
+        }
+
+        // App launch: our copy, if it is still exactly the size that was last
+        // checked against the original, opens the book at once. Resolving the
+        // folder permission and the original took over a second after a cold
+        // start. Any other open does the full check below.
+        if call.getBool("quick") == true {
+            let name = Self.parseFolderChildUri(uri)?.relPath ?? (URL(string: uri)?.path ?? "")
+            let ext0 = (name as NSString).pathExtension
+            if !ext0.isEmpty, ext0.lowercased() != "mkv" {
+                let copy = URL(fileURLWithPath: NSTemporaryDirectory())
+                    .appendingPathComponent("decks/deck_\(stableHash(uri)).\(ext0)")
+                let size = (try? FileManager.default.attributesOfItem(atPath: copy.path))?[.size] as? Int ?? 0
+                if size > 0, size == UserDefaults.standard.integer(forKey: Self.verifiedKey + copy.lastPathComponent) {
+                    call.resolve(["path": copy.path, "size": size, "cached": true])
+                    return
+                }
+            }
         }
 
         // Resolve the URI to a concrete source file plus the security-scoped
@@ -468,6 +489,7 @@ public class FileAccessNativePlugin: CAPPlugin, CAPBridgedPlugin {
             let size = cacheSize
             // Bump lastUsed so getPersistedUriPermissions sorting is fresh.
             touchLastUsed(uri: touchUri)
+            if !remuxMkv { UserDefaults.standard.set(srcSize, forKey: Self.verifiedKey + cacheURL.lastPathComponent) }
             call.resolve([
                 "path":   cacheURL.path,
                 "size":   size,
@@ -498,6 +520,9 @@ public class FileAccessNativePlugin: CAPPlugin, CAPBridgedPlugin {
             let size = (attrs[.size] as? Int) ?? 0
             touchLastUsed(uri: touchUri)
             NSLog("[FileAccess] materialized \(cacheURL.lastPathComponent) size=\(size)")
+            if !remuxMkv, size > 0, size == ((try? FileManager.default.attributesOfItem(atPath: sourceURL.path))?[.size] as? Int) {
+                UserDefaults.standard.set(size, forKey: Self.verifiedKey + cacheURL.lastPathComponent)
+            }
             call.resolve([
                 "path":   cacheURL.path,
                 "size":   size,

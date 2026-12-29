@@ -855,6 +855,7 @@ body.dimmed .card-image {
 <link rel="stylesheet" href="ios-feel.css">
 <link rel="stylesheet" href="android-feel.css">
 <link rel="stylesheet" href="vendor/leaflet/leaflet.css"><!-- place-name map popup (ai-places-ui.js); vendored, no CDN dependency -->
+<script src="boot-trace.js"></script>
 <script src="ai-perf.js"></script><!-- must load FIRST: wraps setInterval/setTimeout for the perf probe -->
 <script src="i18n-strings.js"></script><!-- UI-chrome string table (before i18n.js) -->
 <script src="i18n-strings-prefs-html.js"></script><!-- Preferences-screen (ph.*) chrome strings -->
@@ -883,7 +884,7 @@ body.dimmed .card-image {
        (the card-then-read redraw). Critical styles are inline so it's opaque
        even before theme.css resolves; dots/animation come from theme.css. -->
   <div id="appBootCover" aria-hidden="true"
-       style="position:fixed;inset:0;z-index:2147483646;background:#000;display:flex;align-items:center;justify-content:center;transition:opacity .34s ease;">
+       style="position:fixed;inset:0;z-index:2147483646;background:#000;display:flex;align-items:center;justify-content:center;transition:opacity .18s ease;">
     <div class="rc-dots" style="display:flex;gap:10px;">
       <span class="rc-dot"></span><span class="rc-dot"></span><span class="rc-dot"></span>
     </div>
@@ -912,10 +913,11 @@ body.dimmed .card-image {
       window.revealApp = function () {
         if (revealed || !cover) return;
         revealed = true;
+        window.bootMark?.('reveal');
         hideNativeSplash();
         cover.style.opacity = '0';
         cover.style.pointerEvents = 'none';
-        setTimeout(function () { if (cover) cover.style.display = 'none'; }, 360);
+        setTimeout(function () { if (cover) cover.style.display = 'none'; }, 200);
       };
       setTimeout(window.revealApp, 7000);   // safety backstop
     })();
@@ -2053,6 +2055,7 @@ body.dimmed .card-image {
     </div>
   </div>
 
+<script>window.bootMark && window.bootMark("body");</script>
 <script src="jszip.min.js"></script>
   <script src="zipjs.min.js"></script>
   <script src="fzstd.min.js"></script>
@@ -4021,7 +4024,7 @@ body.dimmed .card-image {
           }
           let cancelled = false;
           try {
-            const matP = fa.materializeToCache({ uri: att.uri });
+            const matP = fa.materializeToCache({ uri: att.uri, quick: !window._bootContentReady });   // quick: launch only
             const mat = prog ? await Promise.race([matP, prog.cancelled.then(() => { cancelled = true; return null; })]) : await matP;
             if (!cancelled && mat?.path && mat.path !== att.cachePath) { att.cachePath = mat.path; touched = true; }
           } catch (e) { debugLog(`⚠️ rehydrate ${kind} failed: ${e.message}`); }

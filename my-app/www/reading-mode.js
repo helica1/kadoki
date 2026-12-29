@@ -3088,6 +3088,7 @@
         bg.getState().then(async (s) => {
           if (s?.playing) bg.pause();
           else if (s?.ready) { await maybeSmartRewindBeforeResume(bg, s); bg.resume(); }
+          else window.openAudiobookMode?.({});   // nothing loaded: start from the saved place
         }).catch(() => {});
       }
     };
@@ -5039,6 +5040,7 @@
     const _openTid = window._activeTitleId;
     const _superseded = () => window._activeTitleId !== _openTid;   // another title was opened meanwhile
     const ok = await abLoadContextForCurrentDeck();
+    window.bootMark?.('context');
     if (!ok || _superseded()) return;
     if (!view) return;
     setPref(KEYS.AUDIOBOOK_OPEN, 'true');
@@ -5305,7 +5307,8 @@
         // audio. Worst case of skipping: the UI attaches without a transport
         // call and the position events sync it within ~1s.
         if (!didResume && opts.autoSwitch) didResume = true;
-      } else if (_floorRaised && pendingStartMs == null && !opts.seekToCurrentPosition) {
+      } else if (_floorRaised && pendingStartMs == null && !opts.seekToCurrentPosition &&
+                 !(opts.launchRestore && window.Capacitor?.getPlatform?.() === 'ios')) {   // resume() would start a paused book; play() below takes it over as it is
         // Native is already playing THIS exact audio AHEAD of our saved spot (the
         // floor above raised startMs to it). Resume in place instead of re-issuing
         // play({startMs}) — which would re-seek the LIVE playhead back by
@@ -5327,7 +5330,11 @@
         // start (it knows if a web-only reload interrupted playing vs paused, and
         // whether the app is foreground) — a paused book must never start itself.
         if (_superseded()) return;
-        await bg.play({ url, startMs: adjStart, rate, launchRestore: !!opts.launchRestore, launchRewindMs: _launchRewindMs });
+        window.bootMark?.('play');
+        const _started = await bg.play({ url, startMs: adjStart, rate, launchRestore: !!opts.launchRestore, launchRewindMs: _launchRewindMs })
+          .catch((e) => { window.bootMark?.('error'); window.placeDiag?.note?.('play-failed', { msg: String(e?.message || e).slice(0, 80) }); throw e; });
+        window.bootMark?.('playing');
+        window._bootAudioReady?.();
         // PLACE-LOSS guard (2026-11-07): confirm native really landed where we
         // asked. A Duo fold switch once left the new title parked at the OLD
         // title's playhead and speed (a native engine hand-off paired the wrong
@@ -5351,8 +5358,15 @@
             try { window.applyActivePlaybackRate?.(); } catch (_) {}
           } catch (_) {}
         };
-        setTimeout(() => _landCheck('1.5s', 1500), 1500);
-        setTimeout(() => _landCheck('5s', 5000), 5000);
+        if (_started?.adopted) {
+          // Native kept this very player through a page reload: its position is
+          // the truth, not our saved one.
+          if (Number(_started.positionMs) > 0) window._audiobookSessionStartMs = _started.positionMs;
+          window.placeDiag?.note?.('adopted', { at: _started.positionMs, to: adjStart });
+        } else {
+          setTimeout(() => _landCheck('1.5s', 1500), 1500);
+          setTimeout(() => _landCheck('5s', 5000), 5000);
+        }
       }
       _abSessionHadAudio = true;   // transport issued — later mode switches are in-session, not boot restores
       // Lock-screen / Control Center metadata, now with cover art pulled from

@@ -667,6 +667,18 @@ public class BackgroundAudioPlugin: CAPPlugin, CAPBridgedPlugin {
     private var lastStopAt: TimeInterval = 0
     private var lastStopHadPlayer = false
     private var lastStopWasPlaying = false
+    // Page reload while a book is loaded: boot's stop({bootHold}) leaves the
+    // player running and the restore's play({launchRestore}) of the same file
+    // adopts it. Dropped for real if that play never comes.
+    private var bootHoldGen = 0
+    private var bootHeld = false
+    // CLIP (play({clip:true}) — the send-to-Anki preview): borrows the book's
+    // player for a few seconds. Until it lands back, the playhead is NOT the
+    // user's place: never saved, never reported as the place, never adopted by a
+    // reload (PLACE-LOSS 2026-12-25: 1:16:17 → 10:43 after a preview).
+    private var clipActive = false
+    private var clipReturnSec: TimeInterval = -1   // the book's place; <0 = unknown
+    private var clipGen = 0
     // Series auto-continue (series.js). When the current book has a next volume
     // with audio, EOF keeps the audio session up and holds a background task so
     // JS can open that volume and play() it with the phone locked — a backgrounded
@@ -813,9 +825,10 @@ public class BackgroundAudioPlugin: CAPPlugin, CAPBridgedPlugin {
         let wasPlaying = p.isPlaying || positionTimer != nil
         NSLog("[BackgroundAudio] interruption began (reason %lu) playing=%d at %.1fs", reason, wasPlaying ? 1 : 0, p.currentTime)
         guard wasPlaying else { return }
-        interruptedWhilePlaying = true
+        interruptedWhilePlaying = !clipActive
         interruptTransportGen = transportGen
         stopPositionTimer()
+        landClip()
         saveLastPositionNow()   // durable now: a call can outlast the process (jetsam / WebView reload)
         emitState(playing: false)
         postLiveTick(ms: Int(p.currentTime * 1000), playing: false)
@@ -921,13 +934,28 @@ public class BackgroundAudioPlugin: CAPPlugin, CAPBridgedPlugin {
 
     /// Persist the live playhead now (url + ms) to UserDefaults.
     private func saveLastPositionNow() {
-        guard let p = player, !playerUrlStr.isEmpty else { return }
+        guard !clipActive, let p = player, !playerUrlStr.isEmpty else { return }
         let ms = Int(p.currentTime * 1000)
         let d = UserDefaults.standard
         d.set(playerUrlStr, forKey: Self.posKeyUrl)   // the file this position belongs to
         d.set(ms, forKey: Self.posKeyMs)
         d.set(Int(Date().timeIntervalSince1970 * 1000), forKey: Self.posKeyTs)
         lastDurableSaveAt = Date().timeIntervalSince1970
+    }
+
+    /// End a clip: put the (silent) player back at the book's place. With no known
+    /// place, unload it, so the next play resolves the saved one.
+    private func landClip() {
+        guard clipActive else { return }
+        if clipReturnSec >= 0, let p = player {
+            seekGeneration += 1
+            p.currentTime = min(p.duration, clipReturnSec)
+            clipActive = false
+            updateNowPlaying()
+            NSLog("[BackgroundAudio] clip over: back at %.1fs", clipReturnSec)
+        } else {
+            stopNow()
+        }
     }
 
     /// Persist an EXPLICIT playhead ms (url + ms). A chapter repeat pauses at a
@@ -1029,6 +1057,7 @@ public class BackgroundAudioPlugin: CAPPlugin, CAPBridgedPlugin {
         let cmd = MPRemoteCommandCenter.shared()
 
         cmd.playCommand.addTarget { [weak self] _ in
+            self?.landClip()
             guard let p = self?.player else { return .commandFailed }
             self?.noteUserTransport()
             self?.ensureSessionActive()
@@ -1053,6 +1082,7 @@ public class BackgroundAudioPlugin: CAPPlugin, CAPBridgedPlugin {
                 guard let self = self else { return }
                 let ms = Int((self.player?.currentTime ?? 0) * 1000)
                 self.stopPositionTimer()
+                self.landClip()
                 self.saveLastPositionNow()   // durable: a paused suspended app can be jetsam-killed with no further save
                 self.emitState(playing: false)
                 self.postLiveTick(ms: ms, playing: false)
@@ -1207,6 +1237,7 @@ public class BackgroundAudioPlugin: CAPPlugin, CAPBridgedPlugin {
             pauseFaded(p) { [weak self] in
                 guard let self = self else { return }
                 self.stopPositionTimer()
+                self.landClip()
                 self.saveLastPositionNow()
                 self.emitState(playing: false)
                 self.postLiveTick(ms: Int(p.currentTime * 1000), playing: false)
@@ -1214,6 +1245,8 @@ public class BackgroundAudioPlugin: CAPPlugin, CAPBridgedPlugin {
             }
             return
         } else {
+            landClip()
+            guard let p = player else { return }
             ensureSessionActive()
             beginRemoteListen(p)
             startFaded(p)
@@ -1257,6 +1290,36 @@ public class BackgroundAudioPlugin: CAPPlugin, CAPBridgedPlugin {
             call.reject("url required")
             return
         }
+        let held = bootHeld
+        bootHeld = false
+        if held, call.getBool("launchRestore") == true, let p = player, Self.normUrl(urlStr) == Self.normUrl(playerUrlStr) {
+            // Same book, still loaded: carry on exactly as it is.
+            let playing = p.isPlaying && !pauseFadePending
+            NSLog("[BackgroundAudio] launch restore: kept the live player (playing=%d)", playing ? 1 : 0)
+            emitState(playing: playing)
+            updateNowPlaying()
+            call.resolve(["adopted": true, "playing": playing, "positionMs": Int(p.currentTime * 1000)])
+            return
+        }
+        let isClip = call.getBool("clip") == true
+        if isClip {
+            if !clipActive {
+                if let p = player, Self.normUrl(urlStr) == Self.normUrl(playerUrlStr) { clipReturnSec = p.currentTime }
+                else { clipReturnSec = (call.getDouble("returnMs") ?? -1000) / 1000 }
+            }
+            clipGen += 1
+            let gen = clipGen
+            // The page ends the clip with pause(); if it died meanwhile, stop here.
+            let secs = max(1, (call.getDouble("clipMs") ?? 30000) / 1000) + 3
+            DispatchQueue.main.asyncAfter(deadline: .now() + secs) { [weak self] in
+                guard let self = self, self.clipActive, self.clipGen == gen else { return }
+                guard let p = self.player else { self.clipActive = false; return }
+                self.pauseFaded(p) { [weak self] in
+                    self?.stopPositionTimer(); self?.landClip(); self?.emitState(playing: false)
+                }
+            }
+        }
+        clipActive = isClip
         currentUrlStr = urlStr   // remember what JS asked us to play (for getState "same audio" check)
         if Self.normUrl(urlStr) != metadataUrl {
             metadataUrl = Self.normUrl(urlStr)
@@ -1291,6 +1354,10 @@ public class BackgroundAudioPlugin: CAPPlugin, CAPBridgedPlugin {
             } else {
                 autoStart = uiVisible
             }
+            #if DEBUG
+            // Measuring launches must never start the user's book.
+            if ProcessInfo.processInfo.environment["KADOKI_NO_AUTOPLAY"] == "1" { autoStart = false }
+            #endif
             NSLog("[BackgroundAudio] launch restore: %@ (reload=%d wasPlaying=%d visible=%d)",
                   autoStart ? "playing" : "loaded PAUSED",
                   (lastStopHadPlayer && now - lastStopAt < 60) ? 1 : 0, lastStopWasPlaying ? 1 : 0, uiVisible ? 1 : 0)
@@ -1423,8 +1490,10 @@ public class BackgroundAudioPlugin: CAPPlugin, CAPBridgedPlugin {
             if autoStart { startPositionTimer() }
             emitState(playing: autoStart)
             updateNowPlaying()
+            if call.getBool("launchRestore") == true { NSLog("[BackgroundAudio] launch restore: book loaded at %d ms", Int(startSec * 1000)) }
             call.resolve(["playing": autoStart])
         } catch {
+            NSLog("[BackgroundAudio] play failed: %@", error.localizedDescription)
             call.reject("play failed: \(error.localizedDescription)")
         }
     }
@@ -1444,6 +1513,7 @@ public class BackgroundAudioPlugin: CAPPlugin, CAPBridgedPlugin {
         let finish: () -> Void = { [weak self] in
             guard let self = self else { return }
             self.stopPositionTimer()
+            self.landClip()              // a paused clip is over
             self.saveLastPositionNow()   // durable on every pause (parity with Android ACTION_PAUSE)
             self.emitState(playing: false)
             self.postLiveTick(ms: Int((self.player?.currentTime ?? 0) * 1000), playing: false)
@@ -1454,7 +1524,9 @@ public class BackgroundAudioPlugin: CAPPlugin, CAPBridgedPlugin {
     }
 
     @objc func resume(_ call: CAPPluginCall) {
+        landClip()
         guard let p = player else { call.resolve(); return }
+        bootHeld = false
         noteUserTransport()
         ensureSessionActive()   // re-activate if a prior stop() deactivated it
         if let r = endRemoteListen(), abs(r - currentRate) > 0.001 {
@@ -1471,13 +1543,36 @@ public class BackgroundAudioPlugin: CAPPlugin, CAPBridgedPlugin {
     }
 
     @objc func stop(_ call: CAPPluginCall) {
+        bootHoldGen += 1
+        bootHeld = false
+        if call.getBool("bootHold") == true, !clipActive, let p = player {
+            bootHeld = true
+            lastStopAt = Date().timeIntervalSince1970
+            lastStopHadPlayer = true
+            lastStopWasPlaying = p.isPlaying && !pauseFadePending
+            saveLastPositionNow()
+            let gen = bootHoldGen
+            DispatchQueue.main.asyncAfter(deadline: .now() + 20) { [weak self] in
+                guard let self = self, self.bootHeld, self.bootHoldGen == gen else { return }
+                self.stopNow()
+            }
+            call.resolve()
+            return
+        }
+        stopNow()
+        call.resolve()
+    }
+
+    private func stopNow() {
+        bootHeld = false
         noteUserTransport()
         stopPositionTimer()
         saveLastPositionNow()   // before the player/url are cleared (parity with Android ACTION_STOP)
         let msAtStop = Int((player?.currentTime ?? 0) * 1000)
         lastStopAt = Date().timeIntervalSince1970
         lastStopHadPlayer = player != nil
-        lastStopWasPlaying = player.map { ($0.isPlaying && !pauseFadePending) } ?? false
+        lastStopWasPlaying = !clipActive && (player.map { ($0.isPlaying && !pauseFadePending) } ?? false)
+        clipActive = false
         fadeGeneration += 1          // a pending faded pause must not emit for a player we're dropping
         let old = player
         player = nil
@@ -1504,11 +1599,11 @@ public class BackgroundAudioPlugin: CAPPlugin, CAPBridgedPlugin {
             catch { NSLog("[BackgroundAudio] session deactivate failed: \(error.localizedDescription)") }
         }
         if let old = old { retireFaded(old, completion: deactivate) } else { deactivate() }
-        call.resolve()
     }
 
     @objc func seek(_ call: CAPPluginCall) {
         guard let p = player else { call.resolve(); return }
+        clipActive = false   // an explicit target is the place
         // External seek: don't let the chapter-repeat detector read this jump as a
         // natural boundary crossing. Guard for a beat and reset the tick history.
         repeatGuardUntil = Date().timeIntervalSince1970 + 0.6; lastTickMs = -1; lastChapterIdx = -1
@@ -2027,17 +2122,28 @@ public class BackgroundAudioPlugin: CAPPlugin, CAPBridgedPlugin {
 
     @objc func getState(_ call: CAPPluginCall) {
         let p = player
-        let positionMs: Int = Int((p?.currentTime ?? 0) * 1000)
+        // During a clip the place is where the book will land, not the clip.
+        let positionMs: Int = Int(((clipActive ? max(0, clipReturnSec) : p?.currentTime) ?? 0) * 1000)
         let durationMs: Int = Int((p?.duration ?? 0) * 1000)
         call.resolve([
             "playing":    p?.isPlaying ?? false,
-            "ready":      p != nil,
+            "ready":      p != nil && !(clipActive && clipReturnSec < 0),
             "positionMs": positionMs,
             "durationMs": durationMs,
             "url":        (p != nil) ? playerUrlStr : "",
-            "engine":     activeEngineName()
+            "engine":     activeEngineName(),
+            "procStartMs": Self.procStartMs
         ])
     }
+    /// When this process started (epoch ms) — boot-trace.js tells a cold launch
+    /// from a page reload with it.
+    private static let procStartMs: Double = {
+        var info = kinfo_proc(); var size = MemoryLayout<kinfo_proc>.stride
+        var mib: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_PID, getpid()]
+        guard sysctl(&mib, 4, &info, &size, nil, 0) == 0 else { return 0 }
+        let t = info.kp_proc.p_starttime
+        return Double(t.tv_sec) * 1000 + Double(t.tv_usec) / 1000
+    }()
 
     private static func fileUrl(_ s: String) -> URL {
         if s.hasPrefix("file://") { return URL(string: s) ?? URL(fileURLWithPath: String(s.dropFirst(7))) }
@@ -2222,7 +2328,7 @@ public class BackgroundAudioPlugin: CAPPlugin, CAPBridgedPlugin {
                               durationMs: Int(p.duration * 1000),
                               playing: p.isPlaying)
             // Native chapter-repeat boundary detection (works backgrounded/locked).
-            self.maybeChapterRepeat(currentMs: Int(p.currentTime * 1000))
+            if !self.clipActive { self.maybeChapterRepeat(currentMs: Int(p.currentTime * 1000)) }
             // Durable place snapshot ~every 5s while playing (BookPlayer-style).
             let now = Date().timeIntervalSince1970
             if p.isPlaying && now - self.lastDurableSaveAt >= 5 { self.saveLastPositionNow() }
@@ -2232,6 +2338,7 @@ public class BackgroundAudioPlugin: CAPPlugin, CAPBridgedPlugin {
                 // AVAudioPlayer rewinds to 0, which must not overwrite the place.
                 if p.currentTime > 0.5 { self.saveLastPositionNow() }
                 self.stopPositionTimer()
+                self.landClip()
             }
         }
         RunLoop.main.add(timer, forMode: .common)
@@ -2359,13 +2466,15 @@ public class BackgroundAudioPlugin: CAPPlugin, CAPBridgedPlugin {
     // suspended and replay in a stale burst on foreground — the rapid
     // card-scroll / stale-restart guards key off it.
     private func emitPosition(positionMs: Int, durationMs: Int, playing: Bool) {
-        self.notifyListeners("position", data: [
+        // A clip's playhead goes only to the editor playing it: every "position"
+        // listener treats what it gets as the user's place.
+        self.notifyListeners(clipActive ? "clipPosition" : "position", data: [
             "positionMs": positionMs,
             "durationMs": durationMs,
             "playing":    playing,
             "ts":         Int(Date().timeIntervalSince1970 * 1000)
         ])
-        postLiveTick(ms: positionMs, playing: playing)
+        if !clipActive { postLiveTick(ms: positionMs, playing: playing) }
         #if os(visionOS)
         // Feed the transport ornament's video progress row.
         NotificationCenter.default.post(name: Notification.Name("KadokiAudioProgress"),
@@ -2438,6 +2547,7 @@ extension BackgroundAudioPlugin {
         // all repeat state inside the hop (it may have changed e.g. via stop()).
         DispatchQueue.main.async { [weak self] in
             guard let self = self else { return }
+            if self.clipActive { self.stopPositionTimer(); self.landClip(); self.emitState(playing: false); return }
             // Last-chapter repeat: the final chapter has no "next" to cross INTO, so the
             // crossing detector never fires for it. Trigger its one repeat here at EOF
             // instead of ending. Mark it done first so the SECOND EOF ends normally.

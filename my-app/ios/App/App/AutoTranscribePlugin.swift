@@ -53,9 +53,14 @@ public class AutoTranscribePlugin: CAPPlugin, CAPBridgedPlugin {
         CAPPluginMethod(name: "getChapters",       returnType: CAPPluginReturnPromise),
     ]
 
-    private var jobBox: AnyObject?
-    private let jobLock = NSLock()
-    private var jobTail: Task<Void, Never>?
+    private var _hostBox: AnyObject?
+    private let hostLock = NSLock()
+    @available(iOS 26.0, *)
+    private var host: TranscribeJobHost {
+        hostLock.lock(); defer { hostLock.unlock() }
+        if let h = _hostBox as? TranscribeJobHost { return h }
+        let h = TranscribeJobHost(); _hostBox = h; return h
+    }
 
     private static let localeId = "ja_JP"
 
@@ -186,9 +191,8 @@ public class AutoTranscribePlugin: CAPPlugin, CAPBridgedPlugin {
                 ])
             },
             onDone: { [weak self] reason, errMsg, fedMs in
-                self?.clearJob(job: nil, ifId: jobId)
                 var data: [String: Any] = ["jobId": jobId, "reason": reason, "fedThroughMs": fedMs]
-                if let e = errMsg { data["error"] = e }
+                if let e = errMsg { data["error"] = "\(e) (open jobs: \(self?.host.liveCount ?? -1))" }
                 self?.notifyListeners("done", data: data)
             }
         )
@@ -200,13 +204,7 @@ public class AutoTranscribePlugin: CAPPlugin, CAPBridgedPlugin {
             durationMs = Double(f.length) / f.processingFormat.sampleRate * 1000.0
         }
 
-        jobLock.lock()
-        // Keep a completion chain even when stop has been requested: an old
-        // analyzer must finish teardown before its replacement can start.
-        (jobBox as? TranscribeJob)?.cancel()
-        jobBox = job
-        jobTail = job.begin(after: jobTail)
-        jobLock.unlock()
+        host.start(job)
 
         call.resolve(["started": true, "durationMs": durationMs])
     }
@@ -215,38 +213,14 @@ public class AutoTranscribePlugin: CAPPlugin, CAPBridgedPlugin {
         guard #available(iOS 26.0, *) else { call.resolve(); return }
         let targetMs = call.getDouble("targetMs") ?? 0
         let jobId = call.getString("jobId")
-        jobLock.lock()
-        let job = jobBox as? TranscribeJob
-        jobLock.unlock()
-        if let job = job, jobId == nil || job.id == jobId {
-            job.setTarget(targetMs)
-        }
+        host.setTarget(targetMs, id: jobId)
         call.resolve()
     }
 
     @objc func stop(_ call: CAPPluginCall) {
-        stopCurrentJob(onlyId: call.getString("jobId"))
+        // The slot is released only after native teardown is complete.
+        if #available(iOS 26.0, *) { host.stop(id: call.getString("jobId")) }
         call.resolve()
-    }
-
-    private func stopCurrentJob(onlyId: String? = nil) {
-        guard #available(iOS 26.0, *) else { return }
-        jobLock.lock()
-        let job = jobBox as? TranscribeJob
-        jobLock.unlock()
-        guard let job = job else { return }
-        if let only = onlyId, job.id != only { return }
-        job.cancel()
-        // onDone clears the slot only after native teardown is complete.
-    }
-
-    private func clearJob(job: AnyObject?, ifId: String) {
-        guard #available(iOS 26.0, *) else { return }
-        jobLock.lock()
-        if let current = jobBox as? TranscribeJob, current.id == ifId {
-            jobBox = nil
-        }
-        jobLock.unlock()
     }
 
     private func stripFileScheme(_ s: String) -> String {
@@ -331,6 +305,44 @@ func atWithTimeout(_ seconds: Double, _ what: String,
             }
         }
     }
+}
+
+/// Owns every job that has not finished its teardown, by identity. iOS can
+/// reload just the web page while jobs keep running here, and the new page may
+/// reuse job ids; tracking one job by id let the old job's completion drop the
+/// new one, which then held its recognizer until the app was relaunched
+/// ("Maximum number of recognizers reached").
+@available(iOS 26.0, *)
+final class TranscribeJobHost: @unchecked Sendable {
+    private let lock = NSLock()
+    private var live: [TranscribeJob] = []
+    private var tail: Task<Void, Never>?
+
+    /// One job runs at a time: everything started earlier is cancelled, and
+    /// the new job waits for the previous teardown.
+    func start(_ job: TranscribeJob) {
+        lock.lock(); defer { lock.unlock() }
+        live.forEach { $0.cancel() }
+        live.append(job)
+        let work = job.begin(after: tail)
+        tail = work
+        Task.detached { [self] in
+            await work.value
+            finished(job)
+        }
+    }
+    private func finished(_ job: TranscribeJob) {
+        lock.lock(); live.removeAll { $0 === job }; lock.unlock()
+    }
+    func setTarget(_ ms: Double, id: String?) {
+        lock.lock(); defer { lock.unlock() }
+        if let job = live.last, id == nil || job.id == id { job.setTarget(ms) }
+    }
+    func stop(id: String?) {
+        lock.lock(); defer { lock.unlock() }
+        for job in live where id == nil || job.id == id { job.cancel() }
+    }
+    var liveCount: Int { lock.lock(); defer { lock.unlock() }; return live.count }
 }
 
 @available(iOS 26.0, *)

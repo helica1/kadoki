@@ -861,7 +861,7 @@
           // Continuous mode with audio already playing also resumes in place
           // so entering audio never rewinds the playhead to the cue's start.
           const resumeOnly = !!window._reentryDismissedByTab || !!(opts && opts.resumeOnly) ||
-                             (continuous && !!window._bgPlaying);
+                             (continuous && !!window._bgPlaying && !(opts && opts.launchRestore));   // a restore always goes through native's play(), which may take over the live player
           // On a COLD RESTORE / title-open (opts.titleOpen), the prior mode is
           // just the boot default ('card'), so seekToCurrentPosition would seek
           // to the READ cursor and rewind the audiobook back to your reading
@@ -1901,12 +1901,14 @@
     // alone) switched into read before the card painted, and the deck-default
     // render + the 800ms DOM-resync then flipped us back to card. Settle first,
     // then switch once, so it sticks — on slow LMK boots too (no fixed timer).
-    let _modeRestoreTries = 0;
+    let _modeRestoreTries = 0, _modeRestoreDone = false;
     async function restoreActiveTitleMode() {
+      if (_modeRestoreDone) return;
       if (!window._bootContentReady) {
         if (_modeRestoreTries++ < 120) setTimeout(restoreActiveTitleMode, 150);
         return;
       }
+      _modeRestoreDone = true;
       if (!window._activeTitleId) {
         // Settled, no title → Library; leave mode as-is and lift the boot cover.
         try { window.revealApp && window.revealApp(); } catch (_) {}
@@ -1942,6 +1944,7 @@
       if (!targetMode && enabled) {
         targetMode = enabled.read ? 'read' : enabled.card ? 'card' : enabled.audio ? 'audio' : null;
       }
+      window.bootMark?.('mode');
       if (targetMode && targetMode !== currentMode &&
           typeof window.setShellMode === 'function') {
         window.setShellMode(targetMode, { force: true, titleOpen: true, launchRestore: true });
@@ -1957,6 +1960,11 @@
         }));
       }
     }
+    // The event starts it at once; the poll above is the fallback.
+    window.addEventListener('kai:boot-content', () => {
+      setTimeout(restoreActiveTitleMode, 0);
+      try { refreshTabAvailability(); } catch (_) {}   // or the tabs ignore taps until the next poll
+    }, { once: true });
     restoreActiveTitleMode();
   }
 

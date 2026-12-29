@@ -800,6 +800,7 @@ async function autoRestoreFromTitles() {
   try {
     if (!window.titleStore) return false;
     const titles = await window.titleStore.list();
+    window.bootMark?.('titles');
     if (!titles?.length) return false;
     // Skip any title quarantined after its deck hard-crashed on load — auto-
     // opening it would just re-trigger the crash. The user lifts the
@@ -816,6 +817,7 @@ async function autoRestoreFromTitles() {
     if (typeof window.rehydrateTitleCachePaths === 'function') {
       try { t = await window.rehydrateTitleCachePaths(t) || t; } catch (e) {}
     }
+    window.bootMark?.('files');
     try { await window.migrateRenamedPlace?.(t); } catch (_) {}
     const a = t.attachments || {};
     debugLog(`autoRestoreFromTitles → "${t.name}" (id=${t.id})`);
@@ -824,6 +826,8 @@ async function autoRestoreFromTitles() {
     // true playhead of the last listen is recoverable no matter what any later
     // restore path overwrites. Fire-and-forget; never moves any position.
     try { window.abSeedFurthestFromNativeSave?.(t); } catch (_) {}
+    window._bootHoldAudio = !!(a.audiobook && !a.deck && t.lastMode === 'audio');
+    if (window._bootHoldAudio) window._bootAudioFirst = new Promise((r) => { window._bootAudioReady = () => setTimeout(r, 1200); });
 
     const setP = async (k, v) => {
       if (isCapacitorEnvironment() && window.Capacitor?.Plugins?.Preferences) {
@@ -3313,6 +3317,7 @@ if (window.currentFieldMappings) {
     // maybeZstd decodes the new-format zstd DB and passes a raw sqlite DB through.
     const dbBytes = window.ApkgReader.maybeZstd(await window.ApkgReader.entryBytes(dbEntry));
 
+    const SQL = await ensureSql();
     const db = new SQL.Database(dbBytes);
     debugLog("✅ Database loaded successfully");
 
@@ -4459,23 +4464,31 @@ window.clearAutoRestoreSuppression = function (titleId) {
   if (titleId) _removeQuarantine(titleId);
 };
 
+// The Anki database engine, loaded with the first Anki deck (most launches
+// never need it).
+let _sqlReady = null;
+function ensureSql() {
+  if (!_sqlReady) {
+    _sqlReady = initSqlJs({ locateFile: () => "sql-wasm.wasm" }).then((S) => (window.SQL = S));
+    _sqlReady.catch(() => { _sqlReady = null; });   // let the next deck try again
+  }
+  return _sqlReady;
+}
+
 async function init() {
   debugLog("🚀 App.js initialization started");
 
   // Initialize Capacitor plugins first
+  window.bootMark?.('init');
   const capacitorReady = await initCapacitorPlugins();
+  window.bootMark?.('plugins');
   debugLog(`Capacitor initialization result: ${capacitorReady}`);
-
-  // Initialize SQL
-  debugLog("Initializing SQL.js...");
-  const SQL = await initSqlJs({ locateFile: file => "sql-wasm.wasm" });
-  window.SQL = SQL;
-  debugLog("✅ SQL.js initialized");
 
   // Boot-crash guard FIRST: if the previous launch started but never reached
   // a stable state (a deck/title crashed during restore), skip auto-restore
   // this launch so we don't re-trigger the same crash and trap the user.
   const boot = await evaluateBootGuard();
+  window.bootMark?.('guard');
 
   // Title-based auto-restore — preferred entry point. Picks the
   // most-recently-opened Title and either (a) bypasses legacy deck restore
@@ -4546,6 +4559,9 @@ async function init() {
   // DOM-resync can't flip it back to card. (Firing earlier, on _activeTitleId
   // alone, switched into read before the card painted and got reset to card.)
   window._bootContentReady = true;
+  window._bootHoldAudio = false;
+  window.dispatchEvent(new CustomEvent('kai:boot-content'));
+  window.bootMark?.('content');
 
   // Set up enhanced file input with URI capture and validation
   debugLog("Setting up file input with validation...");
@@ -4632,7 +4648,10 @@ window.ensureCardRenderedForActiveTitle = function () {
             if (t && a.audiobook && typeof window.loadTitleAsSrtCards === 'function' &&
                 (a.srt || await window.autoTranscribe.available())) {
               debugLog('[autoCards] blank card view — retrying loadTitleAsSrtCards');
-              const ok = await window.loadTitleAsSrtCards(t, false);
+              if (window._activeTitleId !== tid) return;
+              // Never let the rebuilt card move or start the audio.
+              window._skipNextCardAudioRestart = true;
+              const ok = await window.loadTitleAsSrtCards(t, !document.body.classList.contains('mode-card'), { keepAudio: true });
               debugLog('[autoCards] self-heal reload → ' + ok);
               if (ok && typeof window.refreshTabAvailability === 'function') window.refreshTabAvailability();
             }
@@ -4792,11 +4811,12 @@ window.lockScreenCueJump = async function (dir) {
 if (typeof window._loadedContentTitleId === 'undefined') window._loadedContentTitleId = null;
 window._positionSaveBlocked = function () {
   if (window._titleSwitchInFlight) return true;
+  if (window._clipPreview) return true;   // the player is auditioning a clip, not at the user's place
   const c = window._loadedContentTitleId;
   return c != null && c !== window._activeTitleId;
 };
 
-function resetCrossTitlePositionState() {
+function resetCrossTitlePositionState(opts) {
   window._lastAudioCueIdx = -1;
   window._lastAudioCueTitleId = null;
   window._lastAudioCueIdxForStats = -1;
@@ -4821,7 +4841,15 @@ function resetCrossTitlePositionState() {
   // title's file (state.ready === true) and read-mode/audio PLAY RESUMED it —
   // the "plays the old title's audio" bug. The next play then does a fresh
   // bg.play with the new title's path (resolved via _pagedAudioPath).
-  try { window.Capacitor?.Plugins?.BackgroundAudio?.stop?.(); } catch (e) {}
+  // Launch restore of a listening title: if iOS reloaded only the page, native
+  // may still be playing this very book — it holds on and the restore takes the
+  // player over as it is, instead of a stop and a restart.
+  const hold = !!window._bootHoldAudio;
+  window._bootHoldAudio = false;
+  // Rebuilding the cards of the title already open (opening the Timeline does
+  // that) must leave its loaded, possibly playing, book alone.
+  if (opts?.keepAudio) return;
+  try { window.Capacitor?.Plugins?.BackgroundAudio?.stop?.(hold ? { bootHold: true } : {}); } catch (e) {}
   window._pagedAudioPath = null;
   // The position mirror belongs to the OLD title now. A scrub that started
   // before the new audio was ready anchored on it and parked the new title at
@@ -5460,7 +5488,7 @@ async function _cacheFileMissing(path) {
   return true;
 }
 
-window.loadTitleAsSrtCards = async function (title, skipCardDisplay) {
+window.loadTitleAsSrtCards = async function (title, skipCardDisplay, opts) {
   const ab = title?.attachments?.audiobook;
   const srtAtt = title?.attachments?.srt;
   if (!ab || !window.srtParser) return false;
@@ -5494,7 +5522,7 @@ window.loadTitleAsSrtCards = async function (title, skipCardDisplay) {
     alert(window.i18n.t('ap.load_audio_sub_failed', 'Could not load the audio/subtitles for this title.'));
     return false;
   }
-  resetCrossTitlePositionState();
+  resetCrossTitlePositionState(opts);
 
   // Read + parse SRT. iOS can EVICT the materialized cache file (iCloud
   // offload) while leaving a stale cachePath / 0-byte placeholder, so the
@@ -5680,7 +5708,9 @@ window.loadTitleAsSrtCards = async function (title, skipCardDisplay) {
   window._activeTitleId = title.id;
   window._loadedContentTitleId = title.id;   // SRT-cards content is now live for this title
   // Title swap invalidates the audiobook pre-warm cache + reader warm flag.
-  if (typeof window.invalidateAbContext === 'function') window.invalidateAbContext();
+  // Not for a same-title rebuild: without its context the audio engine no longer
+  // owns this book and stops saving the listening place.
+  if (!opts?.keepAudio && typeof window.invalidateAbContext === 'function') window.invalidateAbContext();
   window.dispatchEvent(new CustomEvent('shell:title-change'));
 
   // Show the title as the "deck name" so the rest of the app (which reads
